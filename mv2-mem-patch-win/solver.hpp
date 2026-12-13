@@ -714,6 +714,44 @@ class Evaluator {
     }
     return true;
   }
+  bool deadAfter(uint32_t startPc, unsigned reg) const {
+    // Prove every bounded path after a byte store overwrites the register before any read.
+    FixedList<uint32_t, 64> todo, seen; todo.push_back(startPc);
+    while (!todo.empty()) {
+      auto pc = todo.back(); --todo.count;
+      bool repeat = false; for (auto old : seen) repeat |= old == pc;
+      if (repeat) continue;
+      if (!seen.push_back(pc)) return false;
+      const auto* node = program_.at(pc); if (!node) return false;
+      const auto& i = node->insn;
+      bool kills = false, safe = false;
+      if (i.op == Op::MovReg || i.op == Op::LoadField || i.op == Op::AddImm) {
+        kills = i.dst == reg && i.src != reg && i.width() >= 4;
+        safe = i.src != reg && i.dst != reg;
+      } else if (i.op == Op::CmpImm) {
+        safe = i.dst != reg && (!i.memory() || i.dst != NoReg || (i.detail & 0x100));
+      } else if (i.op == Op::Jmp || i.op == Op::JccSigned) {
+        safe = true;
+      } else if (i.op == Op::Other) {
+        auto o = i.other();
+        if (o == Other::Nop || o == Other::Branch) safe = true;
+        else if (o == Other::RegisterBranch) safe = i.src != reg;
+        else if (o == Other::XorReg) kills = !i.memory() && i.dst == reg && i.src == reg && i.width() >= 4;
+        else if (o == Other::TestReg || o == Other::CmpReg) safe = (i.dst < 32 || i.src < 32) && i.dst != reg && i.src != reg;
+        else if (o == Other::TestImm) safe = i.dst != reg;
+        else if (o == Other::Overwrite) {
+          bool cleanMem = !i.memory() || i.src != NoReg || (i.detail & 0x100);
+          kills = !i.setsFlags() && cleanMem && i.dst == reg && i.src != reg && i.width() >= 4;
+          safe = cleanMem && i.dst != reg && i.src != reg;
+        }
+      }
+      if (kills) continue;
+      if (!safe) return false;
+      if ((i.op == Op::Jmp || i.conditional()) && !todo.push_back(i.target())) return false;
+      if (i.op != Op::Jmp && !todo.push_back(pc + i.length())) return false;
+    }
+    return true;
+  }
   void checkpoints() {
     State state = initial_; state.pc = head_.unaffected; uint32_t changed = 0;
     for (unsigned n = 0; n < 16; ++n) {
@@ -724,17 +762,9 @@ class Evaluator {
       if (repeat) break;
       uint8_t byteStore = NoReg;
       if (i.op == Op::Other && i.other() == Other::Store && i.width() == 1 && i.src < 32 && i.dst != i.src &&
-          (changed & (1u << i.src)) && same(state.regs[i.src], SymVal::constant(0), 1)) {
-        uint32_t next = state.pc + i.length();
-        for (unsigned look = 0; look < 8; ++look) {
-          const auto* after = program_.at(next); if (!after) break;
-          const auto& overwrite = after->insn;
-          if (overwrite.op == Op::Other && overwrite.other() == Other::Nop) { next += overwrite.length(); continue; }
-          if ((overwrite.op == Op::MovReg || overwrite.op == Op::LoadField || (overwrite.op == Op::Other && overwrite.other() == Other::Overwrite)) &&
-              overwrite.dst == i.src && overwrite.src != i.src && overwrite.width() >= 4) byteStore = i.src;
-          break;
-        }
-      }
+          (changed & (1u << i.src)) && same(state.regs[i.src], SymVal::constant(0), 1) &&
+          deadAfter(state.pc + i.length(), i.src))
+        byteStore = i.src;
       checkpoints_.push_back({state.pc, changed, state.regs, i.op == Op::Ret, byteStore});
       if (i.op == Op::Jmp) { state.pc = i.target(); continue; }
       if (i.op == Op::MovReg && i.src == NoReg) {

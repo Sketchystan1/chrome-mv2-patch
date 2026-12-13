@@ -786,6 +786,21 @@ int wmain() {
     check(!autoscan::Discover(image(freeCode, changed)).ready(), "live upper bits at a Boolean store are not discarded");
     changed = storedBool; replace(changed, "41888693030000", "40888093030000");
     check(!autoscan::Discover(image(freeCode, changed)).ready(), "Boolean source register cannot also address the store");
+    auto storedBoolDelayed = hex("41837e50027e0431c9eb3b498b8e280200008b41504180be080200000075198b918800000031c983fa08771a41b80a010000410fa3d0730e83f8050f95c283f80a0f95c120d141888d93030000490fbe85870300004885c07907498b85780300004885c074084889f990909090c38b0d00000000c3");
+    auto delayedReport = autoscan::Discover(image(freeCode, storedBoolDelayed));
+    check(delayedReport.ready() && delayedReport.gates.size() == 2, "Boolean property store accepts register overwritten on every branch after unrelated checks");
+    changed = storedBoolDelayed; replace(changed, "8b0d00000000", "4885c9909090");
+    check(!autoscan::Discover(image(freeCode, changed)).ready(), "branch reading stored Boolean register before overwrite declines");
+    changed = storedBoolDelayed; replace(changed, "4889f9", "909090");
+    check(!autoscan::Discover(image(freeCode, changed)).ready(), "branch returning before overwriting stored Boolean register declines");
+    changed = storedBoolDelayed; replace(changed, "4889f9", "b10190");
+    check(!autoscan::Discover(image(freeCode, changed)).ready(), "partial byte write does not kill upper register bits");
+    changed = storedBoolDelayed; replace(changed, "4889f9", "4803cf");
+    check(!autoscan::Discover(image(freeCode, changed)).ready(), "read-modify-write overwrite does not kill stored Boolean register");
+    changed = storedBoolDelayed; replace(changed, "4885c07408", "8b048b7408");
+    check(!autoscan::Discover(image(freeCode, changed)).ready(), "indexed memory load before overwrite cannot be assumed not to read register");
+    changed = storedBoolDelayed; replace(changed, "4885c07408", "84ed907408");
+    check(!autoscan::Discover(image(freeCode, changed)).ready(), "high-byte test before overwrite cannot be assumed not to read register");
 
     auto broken = image(); put<uint32_t>(broken, 0x198, 0xFFFFFFFF);
     check(!autoscan::Discover(broken).ready(), "truncated PE section");
