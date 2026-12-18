@@ -33,7 +33,30 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(entry['application'], str(application))
             self.assertEqual(entry['binary'], str(binary))
 
-    def test_recorded_source_replays_identity_without_current_channel_lookup(self):
+    def test_edge_stages_top_level_executable_when_extracted_package_lacks_it(self):
+        # ARM64 Edge Update packages extract only the versioned Chrome-bin/<ver>/
+        # directory without a top-level Application/msedge.exe. browser_entry
+        # copies the versioned exe one level up so the launch context matches a
+        # real installation and an app-local proxy DLL can load.
+        for arch, machine in MACHINES.items():
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                version_dir = root / VERSION
+                version_dir.mkdir()
+                binary = version_dir / 'msedge.dll'
+                versioned_exe = version_dir / 'msedge.exe'
+                make_pe(binary, '00', machine=machine)
+                make_pe(versioned_exe, '00', machine=machine)
+                with patch('fetch_arm64_browser.binary_version', return_value=VERSION):
+                    entry = browser_entry(root, 'edge', VERSION, arch)
+                    repeat = browser_entry(root, 'edge', VERSION, arch)
+                staged = root / 'msedge.exe'
+                self.assertTrue(staged.is_file(), 'staged top-level exe must exist')
+                self.assertEqual(entry['executable'], str(staged))
+                self.assertEqual(entry['binary'], str(binary))
+                self.assertEqual(entry['application'], str(root))
+                # A repeat call over the same staged layout must reuse it unchanged.
+                self.assertEqual(repeat, entry)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             payload = b'verified recorded installer'
@@ -130,25 +153,49 @@ class FetchTests(unittest.TestCase):
         for arch, machine in MACHINES.items():
             wrong_machine = 0xAA64 if arch == 'x64' else 0x8664
             for browser, name in (('chrome', 'chrome'), ('edge', 'msedge')):
+                # beside=True: versioned exe only (no top-level); beside=False: top-level exe present
                 for beside in (False, True) if browser == 'edge' else (False,):
                     with self.subTest(arch=arch, browser=browser, beside=beside), tempfile.TemporaryDirectory() as directory:
                         root = Path(directory).resolve()
                         version_dir = root / VERSION; version_dir.mkdir()
                         binary = version_dir / (name + '.dll')
-                        executable = (version_dir if beside else root) / (name + '.exe')
+                        versioned_exe = version_dir / (name + '.exe')
                         make_pe(binary, '00', machine=machine)
-                        make_pe(executable, '00', machine=machine)
+                        if browser == 'edge':
+                            make_pe(versioned_exe, '00', machine=machine)
+                        if not beside:
+                            # top-level exe present — no staging needed
+                            toplevel_exe = root / (name + '.exe')
+                            make_pe(toplevel_exe, '00', machine=machine)
                         with patch('fetch_arm64_browser.binary_version', return_value=VERSION):
                             entry = browser_entry(root, browser, VERSION, arch)
-                            expected = dict(version=f'{browser} {VERSION} {arch.upper()}',
-                                            binary=str(binary), executable=str(executable))
-                            if browser == 'edge' and not beside:
-                                expected['application'] = str(root)
+                            if browser == 'edge' and beside:
+                                # staged copy placed at root; versioned exe unchanged
+                                staged = root / (name + '.exe')
+                                expected = dict(version=f'{browser} {VERSION} {arch.upper()}',
+                                                binary=str(binary), executable=str(staged),
+                                                application=str(root))
+                            else:
+                                executable = root / (name + '.exe')
+                                expected = dict(version=f'{browser} {VERSION} {arch.upper()}',
+                                                binary=str(binary), executable=str(executable))
+                                if browser == 'edge':
+                                    expected['application'] = str(root)
                             self.assertEqual(entry, expected)
-                            make_pe(executable, '00', machine=wrong_machine)
+                            # Wrong machine on all executables should fail (no fallback left)
+                            check_exe = root / (name + '.exe')
+                            make_pe(check_exe, '00', machine=wrong_machine)
+                            if browser == 'edge':
+                                make_pe(versioned_exe, '00', machine=wrong_machine)
                             with self.assertRaises(ValueError):
                                 browser_entry(root, browser, VERSION, arch)
-                            make_pe(executable, '00', machine=machine)
+                            make_pe(check_exe, '00', machine=machine)
+                            if browser == 'edge':
+                                make_pe(versioned_exe, '00', machine=machine)
+                                # Remove the top-level exe so later checks exercise
+                                # fresh staging/version/machine paths instead of the
+                                # already-staged path.
+                                check_exe.unlink(missing_ok=True)
                         for versions in ([VERSION, '159.0.1.0'], ['159.0.1.0']):
                             with patch('fetch_arm64_browser.binary_version', side_effect=versions), self.assertRaises(ValueError):
                                 browser_entry(root, browser, VERSION, arch)

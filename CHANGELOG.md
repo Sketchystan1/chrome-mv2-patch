@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.0.2] - 2026-12-19
+
+- Fix Chrome, Edge 159+.
+
 ## [2.0.1] - 2026-11-21
 
 - Fix Chrome x86, Edge 158+ off-store CRX bugs.

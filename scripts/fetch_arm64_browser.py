@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from urllib.parse import urlsplit
 import urllib.request
@@ -96,6 +97,18 @@ def browser_entry(root, browser, version, arch='arm64'):
         raise ValueError('extracted browser version differs from the vendor update metadata')
     entry = dict(version=f'{browser} {version} {arch.upper()}', executable=str(executable), binary=str(binary))
     if application and executable == root_executable:
+        entry['application'] = str(application)
+    elif browser == 'edge' and application and application.is_relative_to(root):
+        # Edge Update payloads extract only the versioned Chrome-bin/<version>/
+        # directory. Copy that tree's own msedge.exe one level up so the launch
+        # uses a top-level Application-shaped tree and can load an app-local
+        # proxy DLL, matching the installed browser's startup DLL search.
+        staged = application / executable_name
+        if not staged.exists():
+            shutil.copyfile(executable, staged)
+            if _pe_machine(staged) != spec['machine']:
+                raise ValueError('copied top-level Edge executable has the wrong PE machine')
+        entry['executable'] = str(staged)
         entry['application'] = str(application)
     return entry
 
