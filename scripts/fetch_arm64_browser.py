@@ -8,9 +8,9 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 from urllib.parse import urlsplit
 import urllib.request
@@ -98,19 +98,57 @@ def browser_entry(root, browser, version, arch='arm64'):
     entry = dict(version=f'{browser} {version} {arch.upper()}', executable=str(executable), binary=str(binary))
     if application and executable == root_executable:
         entry['application'] = str(application)
-    elif browser == 'edge' and application and application.is_relative_to(root):
-        # Edge Update payloads extract only the versioned Chrome-bin/<version>/
-        # directory. Copy that tree's own msedge.exe one level up so the launch
-        # uses a top-level Application-shaped tree and can load an app-local
-        # proxy DLL, matching the installed browser's startup DLL search.
-        staged = application / executable_name
-        if not staged.exists():
-            shutil.copyfile(executable, staged)
-            if _pe_machine(staged) != spec['machine']:
-                raise ValueError('copied top-level Edge executable has the wrong PE machine')
-        entry['executable'] = str(staged)
-        entry['application'] = str(application)
     return entry
+
+
+def edge_application_roots():
+    roots = []
+    for variable in ('ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)'):
+        value = os.environ.get(variable)
+        if value:
+            root = (Path(value) / 'Microsoft' / 'Edge' / 'Application').resolve()
+            if root not in roots:
+                roots.append(root)
+    return roots
+
+
+def sha256_file(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def installed_edge_entry(arch='arm64', roots=None):
+    machines = {'x64': 0x8664, 'x86': 0x14C, 'arm64': 0xAA64}
+    if arch not in machines:
+        raise ValueError(f'unsupported Edge architecture: {arch}')
+    machine = machines[arch]
+    errors = []
+    search_roots = edge_application_roots() if roots is None else roots
+    for application in search_roots:
+        application = Path(application).resolve()
+        executable = application / 'msedge.exe'
+        if not executable.is_file():
+            continue
+        try:
+            if _pe_machine(executable) != machine:
+                errors.append(f'{executable} has the wrong PE architecture')
+                continue
+            version = binary_version(executable)
+            binaries = []
+            for directory in application.iterdir():
+                binary = directory / 'msedge.dll'
+                if (directory.is_dir() and binary.is_file() and _pe_machine(binary) == machine
+                        and binary_version(binary) == version):
+                    binaries.append(binary.resolve())
+            if len(binaries) != 1:
+                errors.append(f'{application} has {len(binaries)} matching versioned msedge.dll files')
+                continue
+            return dict(version=f'edge {version} {arch.upper()}', executable=str(executable.resolve()),
+                        binary=str(binaries[0]), application=str(application))
+        except (OSError, ValueError) as error:
+            errors.append(f'{application}: {error}')
+    detail = '; '.join(errors) if errors else 'no Edge Application directory was found under Program Files'
+    raise ValueError(f'no installed Edge {arch.upper()} application found: {detail}')
 
 
 def main():
@@ -119,16 +157,41 @@ def main():
     parser.add_argument('--channel', choices=tuple(APPIDS), required=True)
     parser.add_argument('--arch', choices=('x64', 'x86', 'arm64'), default='arm64')
     parser.add_argument('--source', type=Path, help='replay a recorded vendor source.json instead of querying the current channel')
+    parser.add_argument('--installed', action='store_true',
+                        help='use the installed Edge Stable Application tree instead of downloading an extracted copy')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     try:
         out = args.out.resolve()
         if not out.is_relative_to((REPO / '_scratch').resolve()):
             raise ValueError('browser downloads must stay beneath _scratch')
+        out.mkdir(parents=True, exist_ok=False)
+        if args.installed:
+            if args.browser != 'edge' or args.channel != 'stable':
+                raise ValueError('--installed is only valid for Edge Stable')
+            source = {}
+            if args.source:
+                source = json.loads(args.source.read_text(encoding='utf-8-sig'))
+                if (source.get('browser'), source.get('channel'), source.get('architecture')) != (
+                        args.browser, args.channel, args.arch):
+                    raise ValueError(f'recorded source does not match Edge Stable {args.arch}')
+                if not source.get('installed'):
+                    raise ValueError('recorded source is an extracted package, not an installed Edge matrix')
+            entry = installed_edge_entry(args.arch)
+            installed_version = entry['version'].split()[1]
+            if args.source and installed_version != source['version']:
+                raise ValueError(f'runner Edge version {installed_version} differs from recorded Stable {source["version"]}')
+            source.update(version=installed_version, browser=args.browser, channel=args.channel,
+                          architecture=args.arch, installed=True,
+                          application=entry['application'], executable_sha256=sha256_file(entry['executable']),
+                          binary_sha256=sha256_file(entry['binary']))
+            (out / 'source.json').write_text(json.dumps(source, indent=2), encoding='utf-8')
+            (out / 'matrix.json').write_text(json.dumps([entry], indent=2), encoding='utf-8')
+            print(json.dumps(dict(channel=args.channel, **entry)), flush=True)
+            return 0
         seven_zip = find_seven_zip()
         if not seven_zip:
             raise ValueError('7-Zip is required to extract the browser')
-        out.mkdir(parents=True, exist_ok=False)
         if args.source:
             source = json.loads(args.source.read_text(encoding='utf-8-sig'))
             if (source.get('browser'), source.get('channel'), source.get('architecture')) != (args.browser, args.channel, args.arch):

@@ -100,7 +100,7 @@ jobs:
         with:
           name: arm64-test-binaries
           path: mv2-mem-patch-win
-      - name: Fetch stock ARM64 browser
+      - name: Prepare stock ARM64 browser
         id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
@@ -109,12 +109,19 @@ jobs:
           CHANNEL: ${{ matrix.channel }}
         run: |
           $sourceArgs = @()
+          $useInstalledEdge = $env:BROWSER -eq 'edge' -and $env:CHANNEL -eq 'stable'
           if ($env:SOURCE_RUN) {
             gh run download $env:SOURCE_RUN --repo $env:GITHUB_REPOSITORY --name "$env:BROWSER-$env:CHANNEL-arm64-results" --dir _scratch/source
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $sourceArgs = @('--source', '_scratch/source/browser/source.json')
+            $recordedSource = Get-Content -LiteralPath '_scratch/source/browser/source.json' -Raw | ConvertFrom-Json
+            $useInstalledEdge = $useInstalledEdge -and [bool]$recordedSource.installed
           }
-          python scripts/fetch_arm64_browser.py --browser $env:BROWSER --channel $env:CHANNEL --out _scratch/browser @sourceArgs
+          if ($useInstalledEdge) {
+            python scripts/fetch_arm64_browser.py --browser edge --channel stable --arch arm64 --installed --out _scratch/browser @sourceArgs
+          } else {
+            python scripts/fetch_arm64_browser.py --browser $env:BROWSER --channel $env:CHANNEL --out _scratch/browser @sourceArgs
+          }
       - name: Direct Edge app-tree diagnostic with a fresh profile
         id: install_context
         if: matrix.browser == 'edge' && (matrix.channel == 'beta' || matrix.channel == 'canary')
@@ -124,7 +131,17 @@ jobs:
         id: crx
         if: always() && steps.fetch.outcome == 'success'
         continue-on-error: true
-        run: python scripts/test_autoscan_crx.py _scratch/browser/matrix.json --arch arm64 --work _scratch/crx
+        env:
+          BROWSER: ${{ matrix.browser }}
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          $testArgs = @('scripts/test_autoscan_crx.py', '_scratch/browser/matrix.json', '--arch', 'arm64', '--work', '_scratch/crx')
+          if ($env:BROWSER -eq 'edge' -and $env:CHANNEL -eq 'stable') {
+            $source = Get-Content -LiteralPath '_scratch/browser/source.json' -Raw | ConvertFrom-Json
+            if ($source.installed) { $testArgs += '--in-place' }
+          }
+          python @testArgs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Enforce browser test results
         if: always()
         env:
@@ -149,7 +166,13 @@ jobs:
           if (Test-Path -LiteralPath '_scratch/browser/source.json') {
             $source = Get-Content -LiteralPath '_scratch/browser/source.json' -Raw | ConvertFrom-Json
             "Version: $($source.version)" >> $env:GITHUB_STEP_SUMMARY
-            "Installer SHA-256: $($source.sha256)" >> $env:GITHUB_STEP_SUMMARY
+            if ($source.installed) {
+              "Installed Edge application: $($source.application)" >> $env:GITHUB_STEP_SUMMARY
+              "Installed executable SHA-256: $($source.executable_sha256)" >> $env:GITHUB_STEP_SUMMARY
+              "Installed browser DLL SHA-256: $($source.binary_sha256)" >> $env:GITHUB_STEP_SUMMARY
+            } else {
+              "Installer SHA-256: $($source.sha256)" >> $env:GITHUB_STEP_SUMMARY
+            }
           }
           if (Test-Path -LiteralPath '_scratch/crx/scan.json') {
             $report = Get-Content -LiteralPath '_scratch/crx/scan.json' -Raw | ConvertFrom-Json

@@ -17,7 +17,7 @@ approaches and platform lessons.
 | Tool | Purpose | Requirements |
 | --- | --- | --- |
 | `fetch_chrome_binary.py` | Fetch a stock Windows DLL, Linux ELF or macOS framework into `_scratch/`; verify the target architecture and name it using the binary's reported version where available. | Python + 7-Zip |
-| `fetch_arm64_browser.py` | Fetch complete stock Windows Chrome/Edge Stable, Beta or Canary copies for x64, x86 or ARM64 and write a browser-test matrix; verify vendor installer hashes, sizes, PE machines and versions. | Python + 7-Zip |
+| `fetch_arm64_browser.py` | Fetch complete stock Windows Chrome/Edge copies for x64, x86 or ARM64, or build a matrix from the runner's installed Edge Stable tree; verify vendor identities, PE machines and versions. | Python + 7-Zip for fetched copies |
 | `fetch_symbols.py` | Fetch matching PDB, Linux debug-info or macOS dSYM symbols; reject identity mismatches. | Python standard library |
 | `symbols_from_pdb.py` | Resolve named MV2-related functions through Windows dbghelp. | Windows + matching PDB |
 | `symbols_from_elf.py` | Stream an ELF's function symbols into `nm -S` style text without a full demangle/sort pass. | Python standard library |
@@ -159,17 +159,22 @@ separate from the local fixture suite.
 
 `--arch arm64` selects ARM64 helpers and the ARM64 DLL and requires native ARM64
 Windows. The [Windows ARM64 workflow](../.github/workflows/win-arm64-test.yml)
-builds and runs native CTest on `windows-11-arm`. Pushes to `master` also test
-the latest Stable browser builds; manual dispatch tests Stable, Beta and Canary
-in six independent jobs and can select one browser and channel. Each job saves
+builds and runs native CTest on `windows-11-arm`. Pushes to `master` test the
+latest Chrome Stable and the runner-installed Edge Stable; manual dispatch tests
+Stable, Beta and Canary in six independent jobs and can select one browser and
+channel. Each job saves
 vendor download metadata, browser identities and scan reports, including on failure.
-Both browsers run the seven-phase signed CRX/MV2 lifecycle. Edge Beta and Canary
-also run a direct top-level `Application/msedge.exe` diagnostic with only
-app-local `secur32.dll`; the current Edge Update extraction has no top-level
-executable, so its result is `not_tested` until a verified installed layout is
-available. It uses a fresh empty profile and does not establish behavior with a
-preinstalled extension. The CRX lifecycle's registry test DLL is isolated test
-setup and does not count as DLL-only loading evidence. Use
+Both browsers run the seven-phase signed CRX/MV2 lifecycle. Edge Stable uses the
+runner's installed `Application` tree and records the installed executable and
+browser DLL hashes. Its in-place test puts the proxy beside the real
+`Application/msedge.exe`, requires that loaded module path, and removes the proxy
+during cleanup. Profiles, registry state, logs and reports stay beneath
+`_scratch`. The in-place Edge test launches directly without the registry test
+DLL. Use `--installed` and `--in-place` only on a disposable runner. Edge Beta
+and Canary still use extracted copies; their direct top-level
+`Application/msedge.exe` diagnostic reports `not_tested` when the update payload
+does not contain an installed application root. Copied-browser CRX runs use the
+registry test DLL to isolate extension registry reads. Use
 `-f browser=edge -f channel=stable` to rerun Edge Stable alone.
 
 ```text
@@ -186,6 +191,13 @@ root today:
 python scripts/fetch_arm64_browser.py --browser edge --channel canary --out _scratch/arm64-edge
 python scripts/test_autoscan_edge_install.py _scratch/arm64-edge/matrix.json --arch arm64 --work _scratch/edge-install
 python scripts/test_autoscan_crx.py _scratch/arm64-edge/matrix.json --arch arm64 --work _scratch/edge-crx
+```
+
+The ARM64 workflow's Edge Stable job instead uses the installed runner browser:
+
+```text
+python scripts/fetch_arm64_browser.py --browser edge --channel stable --arch arm64 --installed --out _scratch/arm64-edge
+python scripts/test_autoscan_crx.py _scratch/arm64-edge/matrix.json --arch arm64 --work _scratch/edge-crx --in-place
 ```
 
 Use `fetch_arm64_browser.py --source <recorded-source.json>` to replay the same

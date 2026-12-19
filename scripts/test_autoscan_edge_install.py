@@ -69,8 +69,9 @@ def main():
 
     shutil.copytree(application, app, ignore=ignore)
     sandbox_read(app)
-    exe, binary, proxy = (app / source_exe.relative_to(application),
-                          app / source_binary.relative_to(application), app / 'secur32.dll')
+    exe, binary = (app / source_exe.relative_to(application),
+                   app / source_binary.relative_to(application))
+    proxy = exe.with_name('secur32.dll')
     shutil.copyfile(dll, proxy)
     assert digest(proxy) == dll_hash
     assert not any(path.name.lower() in ('version.dll', 'version.dll.disabled') for path in app.rglob('*'))
@@ -104,7 +105,7 @@ def main():
                  '--source-shortcut-location=start-menu', '--user-data-dir=' + str(profile), 'about:blank']
         start = subprocess.STARTUPINFO()
         start.lpDesktop = 'WinSta0\\' + desktop_name
-        process = subprocess.Popen(flags, cwd=app, stdout=subprocess.DEVNULL, stderr=log,
+        process = subprocess.Popen(flags, cwd=exe.parent, stdout=subprocess.DEVNULL, stderr=log,
                                    env=dict(os.environ, LOCALAPPDATA=str(local)),
                                    startupinfo=start, creationflags=subprocess.CREATE_NO_WINDOW)
         deadline = time.monotonic() + 90

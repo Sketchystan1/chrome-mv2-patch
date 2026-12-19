@@ -6,15 +6,17 @@ patches recognized Chrome/Chromium MV2 decisions and optional off-store extensio
 and CRX installation checks in memory. Edge uses separate installer checks.
 
 The user reports that installed Edge SxS Canary 160.0.4415.0 x64 works with
-uBlock Origin 1.76.4. Edge Stable ARM64 passed the seven-phase lifecycle. The
-latest extracted-copy Edge Beta/Canary ARM64 tests read stock gate bytes; their
-verified payloads lack the installed top-level `Application/msedge.exe`, so the
-separate direct DLL-only check reports `not_tested`. Installed Beta/Canary
-support remains unresolved. See
+uBlock Origin 1.76.4. The ARM64 workflow is configured to test Edge Stable against the runner's
+installed `Application` tree and removes its temporary app-local proxy during
+cleanup. Extracted-copy Edge Beta/Canary ARM64 checks still read stock gate
+bytes; their verified payloads lack the installed top-level
+`Application/msedge.exe`, so the direct install-context check reports
+`not_tested`. Installed Beta/Canary support remains unresolved. See
 [PERFORMANCE.md](PERFORMANCE.md#edge-beta-and-canary-arm64-follow-up).
 
-Browser files on disk stay unchanged. Close the browser and remove the added DLL
-to restore its original checks on the next launch. Support depends on recognizing
+The deployed patcher changes live process memory; installed browser files stay
+unchanged. Close the browser and remove the added DLL to restore its original
+checks on the next launch. Support depends on recognizing
 the browser's code; future versions can change those checks or remove MV2 entirely.
 
 ## Startup and cache

@@ -10,7 +10,8 @@ from unittest.mock import patch
 import fetch_arm64_browser as fetch
 
 from _testutil import make_pe
-from fetch_arm64_browser import APPIDS, browser_entry, chrome_source, edge_source, verify_download
+from fetch_arm64_browser import (APPIDS, browser_entry, chrome_source, edge_source,
+                                 installed_edge_entry, verify_download)
 
 VERSION = '160.0.1.0'
 DIGEST = 'ab' * 32
@@ -33,11 +34,11 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(entry['application'], str(application))
             self.assertEqual(entry['binary'], str(binary))
 
-    def test_edge_stages_top_level_executable_when_extracted_package_lacks_it(self):
+    def test_edge_uses_versioned_executable_when_package_lacks_application_entrypoint(self):
         # ARM64 Edge Update packages extract only the versioned Chrome-bin/<ver>/
-        # directory without a top-level Application/msedge.exe. browser_entry
-        # copies the versioned exe one level up so the launch context matches a
-        # real installation and an app-local proxy DLL can load.
+        # directory without a top-level Application/msedge.exe. Keep the matrix
+        # honest about that layout; the installed-Edge workflow uses a separate
+        # matrix built from the runner's actual Application tree.
         for arch, machine in MACHINES.items():
             with self.subTest(arch=arch), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
@@ -50,13 +51,78 @@ class FetchTests(unittest.TestCase):
                 with patch('fetch_arm64_browser.binary_version', return_value=VERSION):
                     entry = browser_entry(root, 'edge', VERSION, arch)
                     repeat = browser_entry(root, 'edge', VERSION, arch)
-                staged = root / 'msedge.exe'
-                self.assertTrue(staged.is_file(), 'staged top-level exe must exist')
-                self.assertEqual(entry['executable'], str(staged))
+                self.assertFalse((root / 'msedge.exe').exists(), 'extraction must not fabricate an install entrypoint')
+                self.assertEqual(entry['executable'], str(versioned_exe))
                 self.assertEqual(entry['binary'], str(binary))
-                self.assertEqual(entry['application'], str(root))
-                # A repeat call over the same staged layout must reuse it unchanged.
+                self.assertNotIn('application', entry)
                 self.assertEqual(repeat, entry)
+
+    def test_installed_edge_entry_uses_real_application_root_and_matching_dll(self):
+        with tempfile.TemporaryDirectory() as directory:
+            application = Path(directory).resolve() / 'Application'
+            version_dir = application / VERSION
+            version_dir.mkdir(parents=True)
+            executable = application / 'msedge.exe'
+            binary = version_dir / 'msedge.dll'
+            make_pe(executable, '00', machine=MACHINES['arm64'])
+            make_pe(binary, '00', machine=MACHINES['arm64'])
+
+            def version(path):
+                return VERSION if Path(path) in (executable, binary) else '159.0.1.0'
+
+            with patch('fetch_arm64_browser.binary_version', side_effect=version):
+                entry = installed_edge_entry('arm64', [application])
+            self.assertEqual(entry, dict(version=f'edge {VERSION} ARM64', executable=str(executable),
+                                         binary=str(binary), application=str(application)))
+
+    def test_installed_edge_entry_rejects_wrong_architecture_and_missing_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            application = Path(directory).resolve() / 'Application'
+            version_dir = application / VERSION
+            version_dir.mkdir(parents=True)
+            make_pe(application / 'msedge.exe', '00', machine=MACHINES['arm64'])
+            make_pe(version_dir / 'msedge.dll', '00', machine=MACHINES['arm64'])
+            with patch('fetch_arm64_browser.binary_version', return_value=VERSION), \
+                 patch('fetch_arm64_browser._pe_machine', return_value=MACHINES['x64']):
+                with self.assertRaisesRegex(ValueError, 'wrong PE architecture'):
+                    installed_edge_entry('arm64', [application])
+            with self.assertRaisesRegex(ValueError, 'no installed Edge ARM64 application found'):
+                installed_edge_entry('arm64', [application / 'missing'])
+
+    def test_installed_edge_fetch_records_runner_identity_without_extracting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            application = root / 'Application'
+            executable = application / 'msedge.exe'
+            binary = application / VERSION / 'msedge.dll'
+            executable.parent.mkdir(parents=True)
+            binary.parent.mkdir()
+            executable.write_bytes(b'installed Edge executable fixture')
+            binary.write_bytes(b'installed Edge DLL fixture')
+            entry = dict(version=f'edge {VERSION} ARM64', executable=str(executable),
+                         binary=str(binary), application=str(application))
+            output = root / '_scratch' / 'installed-edge'
+            argv = ['fetch', '--browser', 'edge', '--channel', 'stable', '--arch', 'arm64',
+                    '--installed', '--out', str(output)]
+            with patch('sys.argv', argv), patch.object(fetch, 'REPO', root), \
+                 patch.object(fetch, 'edge_source', side_effect=AssertionError('installed mode must not query a moving channel')), \
+                 patch.object(fetch, 'installed_edge_entry', return_value=entry), \
+                 patch.object(fetch, 'find_seven_zip', side_effect=AssertionError('installed mode must not extract')):
+                self.assertEqual(fetch.main(), 0)
+            saved_source = json.loads((output / 'source.json').read_text())
+            self.assertEqual(saved_source, dict(version=VERSION, browser='edge', channel='stable', architecture='arm64',
+                installed=True, application=str(application),
+                executable_sha256=fetch.sha256_file(executable), binary_sha256=fetch.sha256_file(binary)))
+            self.assertEqual(json.loads((output / 'matrix.json').read_text()), [entry])
+
+            replay_output = root / '_scratch' / 'installed-edge-replay'
+            replay_argv = ['fetch', '--browser', 'edge', '--channel', 'stable', '--arch', 'arm64',
+                           '--installed', '--source', str(output / 'source.json'), '--out', str(replay_output)]
+            with patch('sys.argv', replay_argv), patch.object(fetch, 'REPO', root), \
+                 patch.object(fetch, 'edge_source', side_effect=AssertionError('recorded source must be reused')), \
+                 patch.object(fetch, 'installed_edge_entry', return_value=entry):
+                self.assertEqual(fetch.main(), 0)
+            self.assertEqual(json.loads((replay_output / 'source.json').read_text()), saved_source)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             payload = b'verified recorded installer'
@@ -153,9 +219,9 @@ class FetchTests(unittest.TestCase):
         for arch, machine in MACHINES.items():
             wrong_machine = 0xAA64 if arch == 'x64' else 0x8664
             for browser, name in (('chrome', 'chrome'), ('edge', 'msedge')):
-                # beside=True: versioned exe only (no top-level); beside=False: top-level exe present
-                for beside in (False, True) if browser == 'edge' else (False,):
-                    with self.subTest(arch=arch, browser=browser, beside=beside), tempfile.TemporaryDirectory() as directory:
+                # Edge can have its installed root entrypoint or only the exe in the version dir.
+                for has_root_exe in (False, True) if browser == 'edge' else (True,):
+                    with self.subTest(arch=arch, browser=browser, has_root_exe=has_root_exe), tempfile.TemporaryDirectory() as directory:
                         root = Path(directory).resolve()
                         version_dir = root / VERSION; version_dir.mkdir()
                         binary = version_dir / (name + '.dll')
@@ -163,18 +229,14 @@ class FetchTests(unittest.TestCase):
                         make_pe(binary, '00', machine=machine)
                         if browser == 'edge':
                             make_pe(versioned_exe, '00', machine=machine)
-                        if not beside:
-                            # top-level exe present — no staging needed
+                        if browser == 'chrome' or has_root_exe:
                             toplevel_exe = root / (name + '.exe')
                             make_pe(toplevel_exe, '00', machine=machine)
                         with patch('fetch_arm64_browser.binary_version', return_value=VERSION):
                             entry = browser_entry(root, browser, VERSION, arch)
-                            if browser == 'edge' and beside:
-                                # staged copy placed at root; versioned exe unchanged
-                                staged = root / (name + '.exe')
+                            if browser == 'edge' and not has_root_exe:
                                 expected = dict(version=f'{browser} {VERSION} {arch.upper()}',
-                                                binary=str(binary), executable=str(staged),
-                                                application=str(root))
+                                                binary=str(binary), executable=str(versioned_exe))
                             else:
                                 executable = root / (name + '.exe')
                                 expected = dict(version=f'{browser} {VERSION} {arch.upper()}',
@@ -183,19 +245,17 @@ class FetchTests(unittest.TestCase):
                                     expected['application'] = str(root)
                             self.assertEqual(entry, expected)
                             # Wrong machine on all executables should fail (no fallback left)
-                            check_exe = root / (name + '.exe')
-                            make_pe(check_exe, '00', machine=wrong_machine)
+                            if browser == 'chrome' or has_root_exe:
+                                check_exe = root / (name + '.exe')
+                                make_pe(check_exe, '00', machine=wrong_machine)
                             if browser == 'edge':
                                 make_pe(versioned_exe, '00', machine=wrong_machine)
                             with self.assertRaises(ValueError):
                                 browser_entry(root, browser, VERSION, arch)
-                            make_pe(check_exe, '00', machine=machine)
+                            if browser == 'chrome' or has_root_exe:
+                                make_pe(check_exe, '00', machine=machine)
                             if browser == 'edge':
                                 make_pe(versioned_exe, '00', machine=machine)
-                                # Remove the top-level exe so later checks exercise
-                                # fresh staging/version/machine paths instead of the
-                                # already-staged path.
-                                check_exe.unlink(missing_ok=True)
                         for versions in ([VERSION, '159.0.1.0'], ['159.0.1.0']):
                             with patch('fetch_arm64_browser.binary_version', side_effect=versions), self.assertRaises(ValueError):
                                 browser_entry(root, browser, VERSION, arch)
