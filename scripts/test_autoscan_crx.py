@@ -168,7 +168,7 @@ def main():
                     shutil.copyfile(dll, proxy)
             elif proxy.exists():
                 assert proxy.resolve().is_relative_to(work)
-                proxy.rename(app / 'secur32.dll.disabled')
+                proxy.rename(proxy.with_name('secur32.dll.disabled'))
             profile = work / ('pv' if phase in ('valid', 'restart', 'cold-restart', 'restore') else 'p-' + phase)
             profile.mkdir(exist_ok=True); local = work / 'local'; local.mkdir(exist_ok=True)
             downloads = profile / 'downloads'; downloads.mkdir(exist_ok=True)
