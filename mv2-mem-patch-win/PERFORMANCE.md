@@ -691,13 +691,13 @@ beside the staged root executable, checks the loaded module path, and keeps the
 browser and all test data inside the job workspace. A hosted run is still needed
 to validate this path on the runner.
 
-The same full-tree staging was tried locally with Edge Stable 159.0.4402.72 x64.
-The stock phase passed, but the patched phase still read stock bytes at RVA
-`0x5ec1a4f`; process inspection showed `Secur32.dll` loaded from `System32`.
-This points to an Edge build or launch-context difference that a full folder copy
-alone does not settle. The workflow now records the loaded security-module paths
-with the phase report; validate that result on the native ARM64 runner before
-calling the Edge Stable failure fixed.
+The same full-tree staging was tried locally with Edge Stable 159.0.4402.72 x64
+and Edge SxS Canary 162.0.4473.0. Both selected Windows' `System32\Secur32.dll`
+through normal app-local DLL search. The Edge CRX test now explicitly preloads the
+project DLL by its path beside the staged executable using the test-only Detours
+launcher. It records that module path, checks the patched decision bytes, and
+runs the CRX/MV2 lifecycle. This is an isolated test load and does not establish
+that ordinary Edge startup loads the app-local DLL without the test launcher.
 
 Local final native CTest passed 20/20 x64 and 18/18 x86. Native Windows ARM64
 [run 44720250707](https://github.com/Sketchystan1/chrome-mv2-patch/actions/runs/44720250707)

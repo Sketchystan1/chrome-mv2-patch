@@ -2,6 +2,7 @@
 // Closing this tool stops that test browser and its remaining child processes.
 #define NOMINMAX
 #include <windows.h>
+#include <array>
 #include <iostream>
 #include <string>
 #include "detours.h"
@@ -19,16 +20,43 @@ static std::wstring quote(const wchar_t* text) {
   return result;
 }
 int wmain(int argc, wchar_t** argv) {
-  if (argc < 3) { std::cerr << "usage: test-launch <registry-test.dll> [--desktop=<name>] <chrome.exe> [arguments]\n"; return 2; }
+  if (argc < 3) { std::cerr << "usage: test-launch <registry-test.dll> [--proxy=<secur32.dll>] [--desktop=<name>] <browser.exe> [arguments]\n"; return 2; }
   int executable = 2;
   wchar_t* desktop = nullptr;
-  if (wcsncmp(argv[2], L"--desktop=", 10) == 0) {
-    desktop = argv[2] + 10; executable = 3;
-    if (!*desktop || argc <= executable) return 2;
+  const wchar_t* proxy = nullptr;
+  while (executable < argc) {
+    if (wcsncmp(argv[executable], L"--desktop=", 10) == 0) {
+      desktop = argv[executable] + 10;
+    } else if (wcsncmp(argv[executable], L"--proxy=", 8) == 0) {
+      proxy = argv[executable] + 8;
+    } else {
+      break;
+    }
+    ++executable;
   }
-  int length = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, argv[1], -1, nullptr, 0, nullptr, nullptr);
-  std::string shim(length, '\0'); BOOL substituted = FALSE;
-  if (!length || !WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, argv[1], -1, shim.data(), length, nullptr, &substituted) || substituted) return 2;
+  if (executable >= argc || (desktop && !*desktop) || (proxy && !*proxy)) return 2;
+  auto ansiPath = [](const wchar_t* path, std::string& output) {
+    int length = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, path, -1, nullptr, 0, nullptr, nullptr);
+    BOOL substituted = FALSE;
+    output.resize(length);
+    return length && WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, path, -1,
+        output.data(), length, nullptr, &substituted) && !substituted;
+  };
+  std::array<std::string, 2> injectedStorage;
+  std::array<LPCSTR, 2> injected{};
+  DWORD injectedCount = 0;
+  if (proxy && !ansiPath(proxy, injectedStorage[injectedCount])) {
+    std::cerr << "proxy path cannot be represented in the system code page\n"; return 2;
+  }
+  if (proxy) {
+    injected[injectedCount] = injectedStorage[injectedCount].c_str();
+    ++injectedCount;
+  }
+  if (!ansiPath(argv[1], injectedStorage[injectedCount])) {
+    std::cerr << "registry shim path cannot be represented in the system code page\n"; return 2;
+  }
+  injected[injectedCount] = injectedStorage[injectedCount].c_str();
+  ++injectedCount;
   std::wstring command;
   for (int n = executable; n < argc; ++n) { if (n != executable) command += L' '; command += quote(argv[n]); }
   HANDLE job = CreateJobObjectW(nullptr, nullptr);
@@ -36,8 +64,9 @@ int wmain(int argc, wchar_t** argv) {
   if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits)) return 2;
   STARTUPINFOW start{}; start.cb = sizeof(start); start.lpDesktop = desktop;
   PROCESS_INFORMATION process{};
-  if (!DetourCreateProcessWithDllExW(argv[executable], command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
-                                    nullptr, nullptr, &start, &process, shim.c_str(), nullptr)) {
+  if (!DetourCreateProcessWithDllsW(argv[executable], command.data(), nullptr, nullptr, FALSE,
+      CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &start, &process,
+      injectedCount, injected.data(), nullptr)) {
     std::cerr << "Cannot create test process: " << GetLastError() << '\n'; CloseHandle(job); return 2;
   }
   if (!AssignProcessToJobObject(job, process.hProcess)) {

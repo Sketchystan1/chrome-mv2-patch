@@ -167,8 +167,11 @@ vendor download metadata, browser identities and scan reports, including on fail
 Both browsers run the seven-phase signed CRX/MV2 lifecycle. Edge Stable copies the
 runner's installed `Application` tree into `_scratch` and records the source,
 staged executable and browser DLL hashes. The copied-tree test puts the proxy
-beside the staged `Application/msedge.exe`, requires that loaded module path, and
-keeps profiles, registry state, logs and reports beneath `_scratch`. Edge Beta
+beside the staged `Application/msedge.exe`; its test launcher preloads that exact
+file and the lifecycle asserts its loaded path and patched gate bytes. This
+confirms patcher behavior on the current Edge build while identifying the load as
+test-assisted rather than normal Windows DLL search. Profiles, registry state,
+logs and reports stay beneath `_scratch`. Edge Beta
 and Canary still use extracted copies; their direct top-level
 `Application/msedge.exe` diagnostic reports `not_tested` when the update payload
 does not contain an installed application root. Copied-browser CRX runs use the
