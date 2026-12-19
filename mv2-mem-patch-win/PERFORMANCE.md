@@ -676,6 +676,29 @@ copy an authenticated user profile, or use injection as proof. DLL-only support
 for installed Beta/Canary remains unresolved. Native ARM64 CTest passed 17/17 in
 each latest focused run.
 
+### Edge Stable ARM64 test context correction (December 19, 2026)
+
+Run 50402712853 failed on Edge Stable 159.0.4402.55 ARM64 at RVA `0x38e347c`
+with stock bytes `e0fe0736`; the browser loaded only Windows' `Secur32.dll`. The
+verified update extraction lacked its installed top-level `Application/msedge.exe`.
+The test staged a copy of the versioned executable at the application root,
+which did not reproduce the runner's installed launch context. The
+`windows-11-arm` image includes Edge Stable 159.0.4402.55, matching this run. The
+default Stable workflow now copies the runner's installed `Application` tree into
+`_scratch`, records the source and staged executable and browser DLL hashes, and
+builds the matrix from the staged root. The copied-tree CRX test places the proxy
+beside the staged root executable, checks the loaded module path, and keeps the
+browser and all test data inside the job workspace. A hosted run is still needed
+to validate this path on the runner.
+
+The same full-tree staging was tried locally with Edge Stable 159.0.4402.72 x64
+and Edge SxS Canary 162.0.4473.0. Both selected Windows' `System32\Secur32.dll`
+through normal app-local DLL search. The Edge CRX test now explicitly preloads the
+project DLL by its path beside the staged executable using the test-only Detours
+launcher. It records that module path, checks the patched decision bytes, and
+runs the CRX/MV2 lifecycle. This is an isolated test load and does not establish
+that ordinary Edge startup loads the app-local DLL without the test launcher.
+
 Local final native CTest passed 20/20 x64 and 18/18 x86. Native Windows ARM64
 [run 44720250707](https://github.com/Sketchystan1/chrome-mv2-patch/actions/runs/44720250707)
 at `ab88b67` passed 17/17 native tests and the four successful ARM64 browser

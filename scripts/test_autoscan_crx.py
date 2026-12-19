@@ -1,7 +1,9 @@
 """Install signed CRX3 controls through Chrome's real Downloads page on Windows.
 
-Only a fresh workspace below _scratch, private profiles, a private desktop and
-an isolated registry subtree are changed. The production DLL is copied unchanged.
+For Edge, the isolated test launcher explicitly preloads the staged app-local
+secur32.dll before browser startup, then verifies its module path and patched
+gate bytes. The browser tree, profiles, registry and test data stay beneath
+_scratch.
 Native signature verification and the Add extension dialog remain in the path.
 """
 import argparse
@@ -21,7 +23,8 @@ import time
 import uuid
 import winreg
 
-from test_autoscan_runtime import digest, memory_check, sandbox_check, sandbox_read, delete_registry
+from test_autoscan_runtime import (digest, memory_check, sandbox_check, sandbox_read,
+                                   security_modules, delete_registry)
 
 REPO = Path(__file__).resolve().parent.parent
 U = C.WinDLL('user32', use_last_error=True)
@@ -160,14 +163,14 @@ def main():
     try:
         for phase in args.phases.split(','):
             patched = phase not in ('stock', 'restore')
-            proxy = app / 'secur32.dll'
+            proxy = exe.with_name('secur32.dll')
             if patched:
                 assert digest(dll) == dll_hash
                 if not proxy.exists():
                     shutil.copyfile(dll, proxy)
             elif proxy.exists():
                 assert proxy.resolve().is_relative_to(work)
-                proxy.rename(app / 'secur32.dll.disabled')
+                proxy.rename(proxy.with_name('secur32.dll.disabled'))
             profile = work / ('pv' if phase in ('valid', 'restart', 'cold-restart', 'restore') else 'p-' + phase)
             profile.mkdir(exist_ok=True); local = work / 'local'; local.mkdir(exist_ok=True)
             downloads = profile / 'downloads'; downloads.mkdir(exist_ok=True)
@@ -189,9 +192,14 @@ def main():
             phase_result = dict(phase=phase)
             primary_error = None
             with (work / (phase + '.stderr')).open('wb') as log:
-                process = subprocess.Popen([str(build / 'test-launch.exe'), str(build / 'registry-test.dll'),
-                    '--desktop=WinSta0\\' + desktop_name] + flags, stdout=subprocess.PIPE, stderr=log,
-                    env=dict(os.environ, LOCALAPPDATA=str(local), MV2_TEST_REGISTRY=registry), creationflags=subprocess.CREATE_NO_WINDOW)
+                launch = [str(build / 'test-launch.exe'), str(build / 'registry-test.dll'),
+                          '--desktop=WinSta0\\' + desktop_name]
+                if edge and patched:
+                    launch.append('--proxy=' + str(proxy))
+                    phase_result['proxy_preload'] = 'test launcher loads staged app-local secur32.dll before Edge startup'
+                process = subprocess.Popen(launch + flags, stdout=subprocess.PIPE, stderr=log,
+                    cwd=exe.parent, env=dict(os.environ, LOCALAPPDATA=str(local), MV2_TEST_REGISTRY=registry),
+                    creationflags=subprocess.CREATE_NO_WINDOW)
                 try:
                     pid = int(process.stdout.readline().strip())
                     phase_result['pid'] = pid
@@ -204,6 +212,14 @@ def main():
                             creationflags=subprocess.CREATE_NO_WINDOW)
                         (work / (phase + '-startup-ui.txt')).write_text(inspected.stdout + inspected.stderr, encoding='utf-8')
                     assert port_file.exists(), 'test browser did not expose DevTools'
+                    if edge and patched:
+                        modules = security_modules(pid)
+                        phase_result['security_modules'] = modules
+                        expected_proxy = os.path.normcase(os.path.abspath(proxy))
+                        loaded_proxies = [os.path.normcase(os.path.abspath(item['path']))
+                                          for item in modules if item.get('name', '').lower() == 'secur32.dll'
+                                          and item.get('path')]
+                        assert expected_proxy in loaded_proxies, f'staged Secur32 was not loaded from beside the executable: {modules}'
                     memory_check(pid, report, patched, True, binary.name); phase_result['memory_gates_checked'] = len(report['gates'])
                     cdp(profile, 'mv3', extension_id, mv3)
                     if phase in ('stock', 'valid', 'tampered', 'no-proof', 'restore'):
