@@ -131,17 +131,7 @@ jobs:
         id: crx
         if: always() && steps.fetch.outcome == 'success'
         continue-on-error: true
-        env:
-          BROWSER: ${{ matrix.browser }}
-          CHANNEL: ${{ matrix.channel }}
-        run: |
-          $testArgs = @('scripts/test_autoscan_crx.py', '_scratch/browser/matrix.json', '--arch', 'arm64', '--work', '_scratch/crx')
-          if ($env:BROWSER -eq 'edge' -and $env:CHANNEL -eq 'stable') {
-            $source = Get-Content -LiteralPath '_scratch/browser/source.json' -Raw | ConvertFrom-Json
-            if ($source.installed) { $testArgs += '--in-place' }
-          }
-          python @testArgs
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        run: python scripts/test_autoscan_crx.py _scratch/browser/matrix.json --arch arm64 --work _scratch/crx
       - name: Enforce browser test results
         if: always()
         env:

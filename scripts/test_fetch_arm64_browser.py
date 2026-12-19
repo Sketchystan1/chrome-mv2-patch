@@ -99,6 +99,8 @@ class FetchTests(unittest.TestCase):
             binary.parent.mkdir()
             executable.write_bytes(b'installed Edge executable fixture')
             binary.write_bytes(b'installed Edge DLL fixture')
+            (application / 'secur32.dll').write_bytes(b'old app-local proxy')
+            (application / 'version.dll').write_bytes(b'old alternate proxy')
             entry = dict(version=f'edge {VERSION} ARM64', executable=str(executable),
                          binary=str(binary), application=str(application))
             output = root / '_scratch' / 'installed-edge'
@@ -110,10 +112,19 @@ class FetchTests(unittest.TestCase):
                  patch.object(fetch, 'find_seven_zip', side_effect=AssertionError('installed mode must not extract')):
                 self.assertEqual(fetch.main(), 0)
             saved_source = json.loads((output / 'source.json').read_text())
+            staged_application = output / 'Application'
+            staged_entry = dict(version=f'edge {VERSION} ARM64', executable=str(staged_application / 'msedge.exe'),
+                                binary=str(staged_application / VERSION / 'msedge.dll'),
+                                application=str(staged_application))
             self.assertEqual(saved_source, dict(version=VERSION, browser='edge', channel='stable', architecture='arm64',
-                installed=True, application=str(application),
-                executable_sha256=fetch.sha256_file(executable), binary_sha256=fetch.sha256_file(binary)))
-            self.assertEqual(json.loads((output / 'matrix.json').read_text()), [entry])
+                installed=True, source_application=str(application), application=str(staged_application),
+                executable_sha256=fetch.sha256_file(staged_entry['executable']),
+                binary_sha256=fetch.sha256_file(staged_entry['binary'])))
+            self.assertEqual(json.loads((output / 'matrix.json').read_text()), [staged_entry])
+            self.assertEqual(fetch.sha256_file(staged_entry['executable']), fetch.sha256_file(executable))
+            self.assertEqual(fetch.sha256_file(staged_entry['binary']), fetch.sha256_file(binary))
+            self.assertFalse((staged_application / 'secur32.dll').exists())
+            self.assertFalse((staged_application / 'version.dll').exists())
 
             replay_output = root / '_scratch' / 'installed-edge-replay'
             replay_argv = ['fetch', '--browser', 'edge', '--channel', 'stable', '--arch', 'arm64',
@@ -122,7 +133,12 @@ class FetchTests(unittest.TestCase):
                  patch.object(fetch, 'edge_source', side_effect=AssertionError('recorded source must be reused')), \
                  patch.object(fetch, 'installed_edge_entry', return_value=entry):
                 self.assertEqual(fetch.main(), 0)
-            self.assertEqual(json.loads((replay_output / 'source.json').read_text()), saved_source)
+            replay_source = json.loads((replay_output / 'source.json').read_text())
+            self.assertEqual(replay_source['version'], saved_source['version'])
+            self.assertEqual(replay_source['source_application'], saved_source['source_application'])
+            self.assertEqual(replay_source['executable_sha256'], saved_source['executable_sha256'])
+            self.assertEqual(replay_source['binary_sha256'], saved_source['binary_sha256'])
+            self.assertNotEqual(replay_source['application'], saved_source['application'])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             payload = b'verified recorded installer'

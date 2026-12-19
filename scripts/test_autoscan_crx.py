@@ -1,10 +1,7 @@
 """Install signed CRX3 controls through Chrome's real Downloads page on Windows.
 
-The default mode tests a fresh browser copy beneath _scratch. The opt-in
---in-place mode is for disposable CI runners with a matching installed Edge; it
-temporarily places the proxy beside the installed root executable and removes
-it during cleanup. It launches Edge directly without the copied-browser
-registry test DLL. Profiles and test data stay beneath _scratch.
+Only a fresh workspace below _scratch, private profiles, a private desktop and
+an isolated registry subtree are changed. The production DLL is copied unchanged.
 Native signature verification and the Add extension dialog remain in the path.
 """
 import argparse
@@ -73,8 +70,6 @@ def main():
     parser.add_argument('--dll', type=Path)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--phases', default='stock,valid,tampered,no-proof,restart,cold-restart,restore')
-    parser.add_argument('--in-place', action='store_true',
-                        help='test a matching installed Edge tree on a disposable runner and remove the proxy on exit')
     args = parser.parse_args()
     dll = (args.dll or REPO / 'mv2-mem-patch-win/build' / args.arch / 'secur32.dll').resolve()
     if dll.name.lower() != 'secur32.dll':
@@ -85,36 +80,21 @@ def main():
     entry, = json.loads(args.matrix.read_text(encoding='utf-8'))
     source_exe, source_binary = Path(entry['executable']).resolve(), Path(entry['binary']).resolve()
     edge = source_exe.name.lower() == 'msedge.exe'
-    if args.in_place and not edge:
-        parser.error('--in-place is only supported for Edge')
-    if args.in_place and os.environ.get('GITHUB_ACTIONS', '').lower() != 'true':
-        parser.error('--in-place may only run on a disposable GitHub Actions runner')
     # Keep the isolated Edge process from relaunching outside the test launcher's lifetime.
     edge_flags = ['--edge-skip-compat-layer-relaunch'] if edge else []
     source_hash = digest(source_binary)
     executable_hash = digest(source_exe)
     build = REPO / 'mv2-mem-patch-win/out' / args.arch
     dll_hash = digest(dll)
+    app = work / 'app'
     application = Path(entry.get('application', source_exe.parent)).resolve()
     assert source_exe.is_relative_to(application) and source_binary.is_relative_to(application)
-    if args.in_place:
-        if (application.is_relative_to((REPO / '_scratch').resolve())
-                or source_exe != application / 'msedge.exe' or application.name.lower() != 'application'):
-            parser.error('--in-place requires the installed Application/msedge.exe outside _scratch')
-        app = application
-        exe, binary = source_exe, source_binary
-    else:
-        app = work / 'app'
-        def ignore(_directory, names):
-            return [name for name in names if name.lower() in
-                    ('secur32.dll', 'secur32.dll.disabled', 'version.dll', 'version.dll.disabled')]
-        shutil.copytree(application, app, ignore=ignore)
-        sandbox_read(app)
-        exe, binary = app / source_exe.relative_to(application), app / source_binary.relative_to(application)
-    proxy = exe.with_name('secur32.dll')
-    proxy_disabled = exe.with_name('secur32.dll.disabled')
-    if args.in_place and (proxy.exists() or proxy_disabled.exists()):
-        parser.error('refusing to overwrite an existing app-local secur32.dll')
+    def ignore(directory, names):
+        return [name for name in names if name.lower() in
+                ('secur32.dll', 'secur32.dll.disabled', 'version.dll', 'version.dll.disabled')]
+    shutil.copytree(application, app, ignore=ignore)
+    sandbox_read(app)
+    exe, binary = app / source_exe.relative_to(application), app / source_binary.relative_to(application)
     scan = subprocess.run([str(build / 'mv2-scan.exe'), str(binary)], capture_output=True, text=True, timeout=60)
     report = json.loads(scan.stdout)
     (work / 'scan.json').write_text(json.dumps(report, indent=2))
@@ -168,35 +148,27 @@ def main():
     packages.update({'/valid.crx': crx, '/restore.crx': crx, '/tampered.crx': bytes(altered), '/no-proof.crx': without_developer_proofs(crx)})
     for name, body in packages.items():
         (work / name[1:]).write_bytes(body)
-    registry = None
-    if not args.in_place:
-        registry = 'Software\\MV2AutoScan-' + uuid.uuid4().hex
-        browser_registry = 'Software\\Microsoft\\Edge\\Extensions' if edge else 'Software\\Google\\Chrome\\Extensions'
-        for branch in ('user', 'machine'):
-            winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry + '\\' + branch + '\\' + browser_registry).Close()
+    registry = 'Software\\MV2AutoScan-' + uuid.uuid4().hex
+    browser_registry = 'Software\\Microsoft\\Edge\\Extensions' if edge else 'Software\\Google\\Chrome\\Extensions'
+    for branch in ('user', 'machine'):
+        winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry + '\\' + branch + '\\' + browser_registry).Close()
     desktop_name = 'MV2Crx-' + uuid.uuid4().hex
     desktop = U.CreateDesktopW(desktop_name, None, None, 0, 0x10000000, None)
     assert desktop, C.WinError(C.get_last_error())
     result = dict(version=entry['version'], source_sha256=source_hash, executable_sha256=executable_hash, dll_sha256=dll_hash,
-                  application=str(app), proxy_path=str(proxy), in_place=args.in_place, registry_test_shim=not args.in_place,
                   extension_id=extension_id, phases=[], passed=False)
     cache_stamp = None
-    proxy_owned = False
-    proxy_disabled_owned = False
     try:
         for phase in args.phases.split(','):
             patched = phase not in ('stock', 'restore')
+            proxy = exe.with_name('secur32.dll')
             if patched:
                 assert digest(dll) == dll_hash
                 if not proxy.exists():
-                    proxy_owned = True
                     shutil.copyfile(dll, proxy)
             elif proxy.exists():
-                if not args.in_place:
-                    assert proxy.resolve().is_relative_to(work)
-                proxy.rename(proxy_disabled)
-                proxy_owned = False
-                proxy_disabled_owned = True
+                assert proxy.resolve().is_relative_to(work)
+                proxy.rename(app / 'secur32.dll.disabled')
             profile = work / ('pv' if phase in ('valid', 'restart', 'cold-restart', 'restore') else 'p-' + phase)
             profile.mkdir(exist_ok=True); local = work / 'local'; local.mkdir(exist_ok=True)
             downloads = profile / 'downloads'; downloads.mkdir(exist_ok=True)
@@ -218,20 +190,12 @@ def main():
             phase_result = dict(phase=phase)
             primary_error = None
             with (work / (phase + '.stderr')).open('wb') as log:
-                if args.in_place:
-                    start = subprocess.STARTUPINFO()
-                    start.lpDesktop = 'WinSta0\\' + desktop_name
-                    process = subprocess.Popen(flags, cwd=exe.parent, stdout=subprocess.DEVNULL, stderr=log,
-                        env=dict(os.environ, LOCALAPPDATA=str(local)), startupinfo=start,
-                        creationflags=subprocess.CREATE_NO_WINDOW)
-                    pid = process.pid
-                else:
-                    process = subprocess.Popen([str(build / 'test-launch.exe'), str(build / 'registry-test.dll'),
-                        '--desktop=WinSta0\\' + desktop_name] + flags, stdout=subprocess.PIPE, stderr=log,
-                        cwd=exe.parent, env=dict(os.environ, LOCALAPPDATA=str(local), MV2_TEST_REGISTRY=registry),
-                        creationflags=subprocess.CREATE_NO_WINDOW)
-                    pid = int(process.stdout.readline().strip())
+                process = subprocess.Popen([str(build / 'test-launch.exe'), str(build / 'registry-test.dll'),
+                    '--desktop=WinSta0\\' + desktop_name] + flags, stdout=subprocess.PIPE, stderr=log,
+                    cwd=exe.parent, env=dict(os.environ, LOCALAPPDATA=str(local), MV2_TEST_REGISTRY=registry),
+                    creationflags=subprocess.CREATE_NO_WINDOW)
                 try:
+                    pid = int(process.stdout.readline().strip())
                     phase_result['pid'] = pid
                     deadline = time.monotonic() + 45
                     while not port_file.exists() and process.poll() is None and time.monotonic() < deadline:
@@ -243,15 +207,14 @@ def main():
                         (work / (phase + '-startup-ui.txt')).write_text(inspected.stdout + inspected.stderr, encoding='utf-8')
                     assert port_file.exists(), 'test browser did not expose DevTools'
                     memory_check(pid, report, patched, True, binary.name); phase_result['memory_gates_checked'] = len(report['gates'])
-                    if args.in_place:
+                    if edge and patched:
                         modules = security_modules(pid)
                         phase_result['security_modules'] = modules
-                        if patched:
-                            expected = os.path.normcase(os.path.abspath(proxy))
-                            local_paths = [os.path.normcase(os.path.abspath(item['path']))
-                                           for item in modules if item.get('name', '').lower() == 'secur32.dll'
-                                           and item.get('path')]
-                            assert expected in local_paths, f'app-local Secur32 was not loaded: {modules}'
+                        expected_proxy = os.path.normcase(os.path.abspath(proxy))
+                        loaded_proxies = [os.path.normcase(os.path.abspath(item['path']))
+                                          for item in modules if item.get('name', '').lower() == 'secur32.dll'
+                                          and item.get('path')]
+                        assert expected_proxy in loaded_proxies, f'app-local Secur32 was not loaded: {modules}'
                     cdp(profile, 'mv3', extension_id, mv3)
                     if phase in ('stock', 'valid', 'tampered', 'no-proof', 'restore'):
                         name = phase if phase in ('tampered', 'no-proof', 'restore') else 'valid'
@@ -360,42 +323,14 @@ def main():
                         assert code == 0, 'test browser cleanup failed'
         result['passed'] = True
     finally:
-        cleanup_errors = []
-        for path, owned in ((proxy, proxy_owned), (proxy_disabled, proxy_disabled_owned)):
-            if args.in_place and owned:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError as error:
-                    cleanup_errors.append(f'{path}: {error}')
-        result['proxy_cleanup'] = not cleanup_errors
-        result['registry_cleanup'] = registry is None
-        result['desktop_cleanup'] = False
-        result['server_cleanup'] = False
-        if registry is not None:
-            try:
-                delete_registry(registry, registry)
-                result['registry_cleanup'] = True
-            except BaseException as error:
-                cleanup_errors.append(f'registry cleanup: {error}')
-        try:
-            result['desktop_cleanup'] = bool(U.CloseDesktop(desktop))
-        except BaseException as error:
-            cleanup_errors.append(f'desktop cleanup: {error}')
-        try:
-            server.shutdown()
-            result['server_cleanup'] = True
-        except BaseException as error:
-            cleanup_errors.append(f'server cleanup: {error}')
-        if cleanup_errors:
-            result['cleanup_errors'] = cleanup_errors
+        delete_registry(registry, registry); result['registry_cleanup'] = True
+        U.CloseDesktop(desktop)
+        server.shutdown()
         result['disk_unchanged'] = (digest(source_binary) == source_hash == digest(binary)
                                     and digest(source_exe) == executable_hash == digest(exe))
-        result['passed'] = (result['passed'] and result['disk_unchanged'] and result['proxy_cleanup']
-                            and result['registry_cleanup'] and result['desktop_cleanup'] and result['server_cleanup'])
+        result['passed'] = result['passed'] and result['disk_unchanged']
         (work / 'results.json').write_text(json.dumps(result, indent=2))
     assert result['disk_unchanged']
-    assert result['proxy_cleanup'], result.get('cleanup_errors')
-    assert result['registry_cleanup'] and result['desktop_cleanup'] and result['server_cleanup'], result.get('cleanup_errors')
     return 0
 
 

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from urllib.parse import urlsplit
 import urllib.request
@@ -117,6 +118,23 @@ def sha256_file(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def stage_installed_edge(entry, out):
+    source_application = Path(entry['application']).resolve()
+    staged_application = (Path(out) / 'Application').resolve()
+    def ignore(_directory, names):
+        return [name for name in names if name.lower() in
+                ('secur32.dll', 'secur32.dll.disabled', 'version.dll', 'version.dll.disabled')]
+    shutil.copytree(source_application, staged_application, ignore=ignore)
+    staged = dict(entry)
+    for key in ('executable', 'binary'):
+        staged[key] = str(staged_application / Path(entry[key]).resolve().relative_to(source_application))
+    staged['application'] = str(staged_application)
+    if (sha256_file(staged['executable']) != sha256_file(entry['executable'])
+            or sha256_file(staged['binary']) != sha256_file(entry['binary'])):
+        raise ValueError('staged Edge application changed during the copy')
+    return staged
+
+
 def installed_edge_entry(arch='arm64', roots=None):
     machines = {'x64': 0x8664, 'x86': 0x14C, 'arm64': 0xAA64}
     if arch not in machines:
@@ -181,8 +199,10 @@ def main():
             installed_version = entry['version'].split()[1]
             if args.source and installed_version != source['version']:
                 raise ValueError(f'runner Edge version {installed_version} differs from recorded Stable {source["version"]}')
+            source_application = entry['application']
+            entry = stage_installed_edge(entry, out)
             source.update(version=installed_version, browser=args.browser, channel=args.channel,
-                          architecture=args.arch, installed=True,
+                          architecture=args.arch, installed=True, source_application=source_application,
                           application=entry['application'], executable_sha256=sha256_file(entry['executable']),
                           binary_sha256=sha256_file(entry['binary']))
             (out / 'source.json').write_text(json.dumps(source, indent=2), encoding='utf-8')

@@ -684,12 +684,20 @@ verified update extraction lacked its installed top-level `Application/msedge.ex
 The test staged a copy of the versioned executable at the application root,
 which did not reproduce the runner's installed launch context. The
 `windows-11-arm` image includes Edge Stable 159.0.4402.55, matching this run. The
-default Stable workflow now builds its matrix from the runner's installed
-`Application` tree and records the installed executable and browser DLL hashes.
-The in-place CRX test launches Edge directly without the registry test DLL,
-places the proxy beside the installed root executable, checks the loaded module
-path, and removes the proxy in cleanup. A hosted run is still needed to validate
-this path on the runner.
+default Stable workflow now copies the runner's installed `Application` tree into
+`_scratch`, records the source and staged executable and browser DLL hashes, and
+builds the matrix from the staged root. The copied-tree CRX test places the proxy
+beside the staged root executable, checks the loaded module path, and keeps the
+browser and all test data inside the job workspace. A hosted run is still needed
+to validate this path on the runner.
+
+The same full-tree staging was tried locally with Edge Stable 159.0.4402.72 x64.
+The stock phase passed, but the patched phase still read stock bytes at RVA
+`0x5ec1a4f`; process inspection showed `Secur32.dll` loaded from `System32`.
+This points to an Edge build or launch-context difference that a full folder copy
+alone does not settle. The workflow now records the loaded security-module paths
+with the phase report; validate that result on the native ARM64 runner before
+calling the Edge Stable failure fixed.
 
 Local final native CTest passed 20/20 x64 and 18/18 x86. Native Windows ARM64
 [run 44720250707](https://github.com/Sketchystan1/chrome-mv2-patch/actions/runs/44720250707)
