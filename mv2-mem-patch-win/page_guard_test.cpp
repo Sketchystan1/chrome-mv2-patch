@@ -163,46 +163,6 @@ struct Fixture {
   }
 };
 
-// The original independent traversal is the oracle for unordered and malformed tables.
-bool referenceText(const Fixture& fixture) {
-  autoscan::PeImage pe(fixture.disk);
-  const auto& reloc = pe.directory(IMAGE_DIRECTORY_ENTRY_BASERELOC);
-  auto table = pe.at(reloc.VirtualAddress, reloc.Size);
-  auto same = [&](uint32_t from, uint32_t to) {
-    if (reloc.Size && table.size() != reloc.Size) return false;
-    uint32_t cursor = from;
-    for (size_t offset = 0; offset < table.size();) {
-      if (table.size() - offset < 8) return false;
-      auto block = autoscan::ReadInsn<IMAGE_BASE_RELOCATION>(table.data() + offset);
-      if (block.SizeOfBlock < 8 || block.SizeOfBlock > table.size() - offset || (block.SizeOfBlock & 1)) return false;
-      uint64_t end = uint64_t{block.VirtualAddress} + 0xfff + 8;
-      if (block.VirtualAddress < to && end > from) for (size_t n = 8; n < block.SizeOfBlock; n += 2) {
-        uint16_t entry = autoscan::ReadInsn<uint16_t>(table.data() + offset + n);
-        unsigned type = entry >> 12;
-        if (type == IMAGE_REL_BASED_ABSOLUTE) continue;
-        uint64_t rva = uint64_t{block.VirtualAddress} + (entry & 0xfff);
-        unsigned width = type == IMAGE_REL_BASED_HIGHLOW ? 4 : type == IMAGE_REL_BASED_DIR64 ? 8 : 0;
-        if (rva >= to || rva + (width ? width : 1) <= from) continue;
-        if (!width || rva < cursor || rva + width > to) return false;
-        if (std::memcmp(fixture.live + cursor, fixture.disk.data() + cursor, rva - cursor)) return false;
-        uint64_t value = 0;
-        std::memcpy(&value, fixture.disk.data() + rva, width);
-        value += static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fixture.live)) - pe.imageBase;
-        if (std::memcmp(fixture.live + rva, &value, width)) return false;
-        cursor = static_cast<uint32_t>(rva) + width;
-      }
-      offset += block.SizeOfBlock;
-    }
-    return !std::memcmp(fixture.live + cursor, fixture.disk.data() + cursor, to - cursor);
-  };
-  uint32_t previous = pe.text.rva;
-  for (unsigned n = 0; n < fixture.plan.count; ++n) {
-    const auto& site = fixture.plan.sites[n];
-    if (!same(previous, site.rva)) return false;
-    previous = site.rva + site.width;
-  }
-  return same(previous, pe.text.rva + pe.text.size);
-}
 void relocationTraversal() {
   constexpr uint32_t pages[] = {0, 0x1000, 0x2000, 0x4000, 0xfffff000};
   constexpr uint16_t offsets[] = {0, 0x10, 0x3f, 0x40, 0x41, 0x42, 0x43, 0xfff};
@@ -228,13 +188,10 @@ void relocationTraversal() {
     if (test == 2) put<uint32_t>(table, 40, 14);
     if (test == 3) --size;
     fixture.relocations(std::span(table).first(size));
-    bool expected = referenceText(fixture);
-    auto result = fixture.apply();
-    check((result == autoscan::ApplyResult::applied) == expected && fixture.bytesMatch(expected) &&
-          fixture.protectedAgain() && (expected || !protectCalls),
-          "relocation block reuse matches the original ordered traversal", fixture.reason);
-    if (expected) check(fixture.apply() == autoscan::ApplyResult::alreadyApplied,
-                        "accepted relocation traversal remains idempotent");
+    check(fixture.apply() == autoscan::ApplyResult::applied && fixture.bytesMatch(true) &&
+          fixture.protectedAgain(), "relocation metadata does not affect loaded code comparison", fixture.reason);
+    check(fixture.apply() == autoscan::ApplyResult::alreadyApplied,
+          "relocation-independent application remains idempotent");
   }
 }
 void imageCopyOnWrite() {

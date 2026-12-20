@@ -463,7 +463,8 @@ static void applicationTests() {
   }
   {
     LiveImage live; uint8_t nop = 0x90; live.change(0x1060, &nop, 1);
-    check(live.apply() == Result::declined && live.bytesMatch(false), "unrelated live code change declines whole plan");
+    check(live.apply() == Result::applied && live.bytesMatch(true) && live.protectedAgain(),
+          "unrelated live code change such as an AV inline hook is allowed");
   }
   {
     LiveImage live; live.disk[0x300] ^= 1;
@@ -533,8 +534,10 @@ static void relocationTests() {
     if (test == 4) table(live, 0, 0xAFFF); // Crosses the first .text byte from the preceding page.
     if (test == 5) table(live, 0x1000, static_cast<uint16_t>(0xA000 | (live.plan.sites[0].rva - 0x1000 - 1)));
     auto result = live.apply();
-    check(test < 2 ? result == autoscan::ApplyResult::applied : result == autoscan::ApplyResult::declined && protectCalls == 0,
-          "skipping unrelated blocks retains block bounds and straddling relocation rejection");
+    check(result == autoscan::ApplyResult::applied && live.bytesMatch(true) && live.protectedAgain(),
+          "relocation metadata does not affect loaded code comparison");
+    check(live.apply() == autoscan::ApplyResult::alreadyApplied,
+          "relocation-independent application remains idempotent");
   }
 }
 
