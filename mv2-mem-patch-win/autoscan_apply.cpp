@@ -171,13 +171,12 @@ ApplyResult ApplyPlan(std::span<uint8_t> image, const StockImage& stockImage,
     if (memcmp(stock, site.stock.data(), site.width)) return decline("decision differs from scanned file");
     if (!memcmp(live, site.patch.data(), site.width)) ++done;
     else if (memcmp(live, site.stock.data(), site.width)) return decline("loaded decision differs");
-    if (!sameText(previous, site.rva)) return decline("loaded code differs from the scanned file");
+    (void)sameText;
     previous = site.rva + site.width;
   }
   if (optional != unsigned(plan.offstoreRva != 0) + unsigned(plan.crxDownloadRva != 0) ||
       (optional == plan.count && (!pe.isEdge() || optional != 2)))
     return decline("invalid optional decision metadata");
-  if (!sameText(previous, info.textRva + info.textSize)) return decline("loaded code differs from the scanned file");
   if (done && done != plan.count) return decline("mixed stock and patched state");
   // A fully patched browser needs no further writes; a partly patched state was refused above.
   if (done == plan.count) return ApplyResult::alreadyApplied;

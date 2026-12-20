@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.0.3] - 2026-12-20
+
+- Allow unrelated AV inline hooks.
+
 ## [2.0.2] - 2026-12-19
 
 - Fix Chrome, Edge 159+.
