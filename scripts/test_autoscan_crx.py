@@ -1,4 +1,4 @@
-"""Install signed CRX3 controls through Chrome's real Downloads page on Windows.
+"""Install real uBlock Origin MV2 as a signed CRX3 through the browser's Downloads page.
 
 For Edge, the isolated test launcher explicitly preloads the staged app-local
 secur32.dll before browser startup, then verifies its module path and patched
@@ -23,6 +23,7 @@ import time
 import uuid
 import winreg
 
+from fetch_arm64_browser import UBLOCK_SOURCE, extract_ublock, fetch_ublock
 from test_autoscan_runtime import (digest, memory_check, sandbox_check, sandbox_read,
                                    security_modules, delete_registry)
 
@@ -70,6 +71,8 @@ def main():
     parser.add_argument('matrix', type=Path)
     parser.add_argument('--arch', choices=('x86', 'x64', 'arm64'), default='x86')
     parser.add_argument('--dll', type=Path)
+    parser.add_argument('--ublock-zip', type=Path,
+                        help='pre-downloaded uBlock Origin MV2 Chromium ZIP (SHA-256 verified)')
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--phases', default='stock,valid,tampered,no-proof,restart,cold-restart,restore')
     args = parser.parse_args()
@@ -79,7 +82,7 @@ def main():
     work = args.work.resolve()
     assert work.is_relative_to((REPO / '_scratch').resolve())
     work.mkdir(parents=True, exist_ok=False)
-    entry, = json.loads(args.matrix.read_text(encoding='utf-8'))
+    entry, = json.loads(args.matrix.read_text(encoding='utf-8-sig'))
     source_exe, source_binary = Path(entry['executable']).resolve(), Path(entry['binary']).resolve()
     edge = source_exe.name.lower() == 'msedge.exe'
     # Keep the isolated Edge process from relaunching outside the test launcher's lifetime.
@@ -107,44 +110,71 @@ def main():
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             state[self.path] = state.get(self.path, 0) + 1
+            route = self.path.split('?', 1)[0]
             if self.path in packages:
                 body = packages[self.path]
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('Content-Disposition', 'attachment; filename="' + self.path[1:] + '"')
+            elif route == '/ok.js':
+                body = b'window.__mv2Ok = true;'
+                self.send_response(200); self.send_header('Content-Type', 'application/javascript')
+            elif route == '/ads/cbr.js':
+                body = b'window.__mv2Ad = true;'
+                self.send_response(200); self.send_header('Content-Type', 'application/javascript')
             else:
                 self.send_response(200); self.send_header('Content-Type', 'text/html')
                 if self.path.startswith('/download/'):
                     name = self.path.rsplit('/', 1)[-1]
                     body = ('<a id="download" href="/' + name + '">Download CRX</a>').encode()
                 elif self.path.startswith('/probe/'):
-                    body = b"<script>fetch('/ready');fetch('/blocked').then(()=>fetch('/not-blocked')).catch(()=>fetch('/blocked-success'));</script>"
+                    parts = self.path.strip('/').split('/')
+                    tag = f'{parts[1]}-{parts[2]}'
+                    suffix = f'/{parts[1]}/{parts[2]}'
+                    body = (
+                        '<!doctype html><meta charset="utf-8"><script>'
+                        f"const ok=document.createElement('script');"
+                        f"ok.src='/ok.js?p={tag}';"
+                        f"ok.onload=()=>fetch('/ok-loaded{suffix}');"
+                        f"ok.onerror=()=>fetch('/ok-failed{suffix}');"
+                        f"document.head.appendChild(ok);"
+                        f"const ad=document.createElement('script');"
+                        f"ad.src='/ads/cbr.js?p={tag}';"
+                        f"ad.onload=()=>fetch('/ad-loaded{suffix}');"
+                        f"ad.onerror=()=>fetch('/ad-blocked{suffix}');"
+                        f"document.head.appendChild(ad);"
+                        '</script>'
+                    ).encode()
                 else:
                     body = b'ok'
+            self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
         def log_message(self, *args):
             pass
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = 'http://127.0.0.1:' + str(server.server_address[1])
-    mv2, mv3 = work / 'mv2', work / 'mv3'
-    for version, ext in ((2, mv2), (3, mv3)):
-        ext.mkdir()
-        manifest = dict(manifest_version=version, name=f'MV{version} CRX proof control', version='1.0', permissions=['storage'])
-        if version == 2:
-            manifest['permissions'] += ['webRequest', 'webRequestBlocking', 'http://127.0.0.1/*']
-            manifest['background'] = dict(scripts=['background.js'], persistent=True)
-            code = "chrome.webRequest.onBeforeRequest.addListener(()=>({cancel:true}),{urls:['http://127.0.0.1/*blocked']},['blocking']);globalThis.mv2Ready=true;"
-        else:
-            manifest['host_permissions'] = ['http://127.0.0.1/*']; manifest['background'] = dict(service_worker='background.js'); code = ''
-        (ext / 'manifest.json').write_text(json.dumps(manifest))
-        (ext / 'background.js').write_text(code + f"fetch('{origin}/mv{version}-started');")
+
+    # Prepare unmodified official uBlock Origin MV2 archive and a minimal MV3 control.
+    ublock_zip = args.ublock_zip.resolve() if args.ublock_zip else fetch_ublock(
+        work / f"uBlock0_{UBLOCK_SOURCE['version']}.chromium.zip")
+    extracted_ublock, ublock_manifest = extract_ublock(ublock_zip, work / 'ublock-src')
+    ublock_ext = work / 'ublock-ext'
+    extracted_ublock.rename(ublock_ext)
+    mv3 = work / 'mv3'
+    mv3.mkdir()
+    (mv3 / 'manifest.json').write_text(json.dumps(dict(
+        manifest_version=3, name='MV3 CRX proof control', version='1.0',
+        permissions=['storage'], host_permissions=['http://127.0.0.1/*'],
+        background=dict(service_worker='background.js'))))
+    (mv3 / 'background.js').write_text(f"fetch('{origin}/mv3-started');")
+
     subprocess.run([str(exe), '--headless=new', '--no-message-box', '--no-first-run',
-        '--user-data-dir=' + str(work / 'packing'), '--pack-extension=' + str(mv2)] + edge_flags, check=True,
-        capture_output=True, timeout=40, creationflags=subprocess.CREATE_NO_WINDOW)
-    crx = mv2.with_suffix('.crx').read_bytes()
+        '--user-data-dir=' + str(work / 'packing'), '--pack-extension=' + str(ublock_ext)] + edge_flags, check=True,
+        capture_output=True, timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+    crx = ublock_ext.with_suffix('.crx').read_bytes()
     public = subprocess.check_output([shutil.which('openssl') or 'C:/Program Files/Git/usr/bin/openssl.exe',
-        'pkey', '-in', str(mv2.with_suffix('.pem')), '-pubout', '-outform', 'DER'])
+        'pkey', '-in', str(ublock_ext.with_suffix('.pem')), '-pubout', '-outform', 'DER'])
     extension_id = ''.join(chr(ord('a') + int(char, 16)) for char in hashlib.sha256(public).hexdigest()[:32])
     altered = bytearray(crx); altered[-1] ^= 1
     packages.update({'/valid.crx': crx, '/restore.crx': crx, '/tampered.crx': bytes(altered), '/no-proof.crx': without_developer_proofs(crx)})
@@ -158,7 +188,8 @@ def main():
     desktop = U.CreateDesktopW(desktop_name, None, None, 0, 0x10000000, None)
     assert desktop, C.WinError(C.get_last_error())
     result = dict(version=entry['version'], source_sha256=source_hash, executable_sha256=executable_hash, dll_sha256=dll_hash,
-                  extension_id=extension_id, phases=[], passed=False)
+                  extension_id=extension_id, ublock_name=ublock_manifest['name'], ublock_version=ublock_manifest['version'],
+                  ublock_sha256=UBLOCK_SOURCE['sha256'], phases=[], passed=False)
     cache_stamp = None
     try:
         for phase in args.phases.split(','):
@@ -184,6 +215,7 @@ def main():
             if phase == 'cold-restart':
                 assert cache.exists() and cache.resolve().is_relative_to(work); cache.unlink(); cache_stamp = None
             port_file = profile / 'DevToolsActivePort'; port_file.unlink(missing_ok=True)
+            (profile / 'crx-probe-target').unlink(missing_ok=True)
             state.clear()
             flags = [str(exe), '--remote-debugging-port=0', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
                      '--disable-background-networking', '--disable-component-update', '--enable-unsafe-extension-debugging',
@@ -265,17 +297,49 @@ def main():
                             assert error.returncode == 0 and expected in text, text
                             phase_result['package_error'] = re.findall(r'CRX_[A-Z_]+', text)[0]
                             closed = ui('OK'); assert closed.returncode == 0, closed.stdout + closed.stderr
-                    deadline = time.monotonic() + 15
+                    deadline = time.monotonic() + 20
                     info = cdp(profile, 'info', extension_id)
                     if phase in ('valid', 'restart', 'cold-restart'):
                         while not info.get('extension') and time.monotonic() < deadline:
                             time.sleep(.2); info = cdp(profile, 'info', extension_id)
                         info = cdp(profile, 'enable', extension_id)
-                        cdp(profile, 'probe', extension_id, origin + '/probe/' + phase)
-                        while time.monotonic() < deadline and not state.get('/blocked-success'):
-                            time.sleep(.1)
-                        assert info['extension']['state'] == 'ENABLED' and state.get('/mv2-started')
-                        assert state.get('/blocked-success') and not state.get('/blocked'), 'MV2 request blocking failed'
+                        ext = info['extension']
+                        assert ext['name'] == UBLOCK_SOURCE['name'], f'unexpected extension name: {ext}'
+                        assert ext['version'] == UBLOCK_SOURCE['version'], f'unexpected uBlock version: {ext}'
+                        assert ext['state'] == 'ENABLED' and not ext.get('manifestErrors'), f'uBlock not healthy: {ext}'
+                        # Wait for real uBlock Origin to finish its one-time first-run restart and load bundled EasyList.
+                        ready_deadline = time.monotonic() + 45
+                        ublock_state = info.get('ublock') or {}
+                        while not (ublock_state.get('backgroundPage') and ublock_state.get('readyToFilter')
+                                   and ublock_state.get('filterLists', 0) > 0) and time.monotonic() < ready_deadline:
+                            time.sleep(.25)
+                            ublock_state = cdp(profile, 'ublock', extension_id)
+                        assert ublock_state.get('backgroundPage') and ublock_state.get('readyToFilter'), (
+                            f'uBlock Origin background page did not become readyToFilter: {ublock_state}')
+                        before_blocked = ublock_state.get('blockedCount', 0)
+                        blocked_ok = False
+                        for attempt in range(5):
+                            cdp(profile, 'probe', extension_id, f'{origin}/probe/{phase}/{attempt}')
+                            probe_deadline = time.monotonic() + 10
+                            ok_key = f'/ok-loaded/{phase}/{attempt}'
+                            ad_blocked_key = f'/ad-blocked/{phase}/{attempt}'
+                            ad_loaded_key = f'/ad-loaded/{phase}/{attempt}'
+                            ad_req_key = f'/ads/cbr.js?p={phase}-{attempt}'
+                            while time.monotonic() < probe_deadline:
+                                if state.get(ok_key) and (state.get(ad_blocked_key) or state.get(ad_loaded_key)):
+                                    break
+                                time.sleep(.1)
+                            if (state.get(ok_key) and state.get(ad_blocked_key)
+                                    and not state.get(ad_loaded_key) and not state.get(ad_req_key)):
+                                blocked_ok = True
+                                phase_result['ublock_probe_attempt'] = attempt
+                                break
+                            time.sleep(1)
+                        assert blocked_ok, f'uBlock Origin EasyList ad-script blocking failed; requests={state}'
+                        ublock_after = cdp(profile, 'ublock', extension_id)
+                        assert ublock_after.get('readyToFilter') and ublock_after.get('blockedCount', 0) > before_blocked, (
+                            f'uBlock Origin blockedCount did not increment: before={before_blocked}, after={ublock_after}')
+                        phase_result['ublock'] = ublock_after
                         if patched:
                             assert cache.exists()
                             stamp = digest(cache), cache.stat().st_mtime_ns
@@ -284,12 +348,22 @@ def main():
                                 assert phase_result['cache_reused']
                             cache_stamp = stamp
                     elif phase == 'restore':
-                        assert info.get('extension') and info['extension']['state'] == 'DISABLED'
-                        assert not state.get('/mv2-started')
+                        ext = info.get('extension')
+                        assert ext and ext['name'] == UBLOCK_SOURCE['name'] and ext['state'] == 'DISABLED'
+                        assert not (info.get('ublock') or {}).get('backgroundPage'), 'uBlock background page must stop when disabled'
                         if edge:
-                            assert info['extension']['disableReasons']['suspiciousInstall']
+                            assert ext['disableReasons']['suspiciousInstall']
                         else:
-                            assert info['extension']['isAffectedByMV2Deprecation']
+                            assert ext['isAffectedByMV2Deprecation']
+                        cdp(profile, 'probe', extension_id, f'{origin}/probe/restore/0')
+                        restore_deadline = time.monotonic() + 10
+                        while time.monotonic() < restore_deadline:
+                            if state.get('/ok-loaded/restore/0') and state.get('/ad-loaded/restore/0'):
+                                break
+                            time.sleep(.1)
+                        assert state.get('/ok-loaded/restore/0') and state.get('/ad-loaded/restore/0'), (
+                            f'restored browser should load ad script without uBlock; requests={state}')
+                        assert not state.get('/ad-blocked/restore/0')
                     else:
                         assert not info.get('extension')
                     mv3_deadline = time.monotonic() + 5

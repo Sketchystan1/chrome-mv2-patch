@@ -7,11 +7,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 import fetch_arm64_browser as fetch
 
 from _testutil import make_pe
 from fetch_arm64_browser import (APPIDS, browser_entry, chrome_source, edge_source,
-                                 installed_edge_entry, verify_download)
+                                 extract_ublock, fetch_ublock, installed_edge_entry, verify_download)
 
 VERSION = '160.0.1.0'
 DIGEST = 'ab' * 32
@@ -278,6 +279,42 @@ class FetchTests(unittest.TestCase):
                         make_pe(binary, '00', machine=wrong_machine)
                         with self.assertRaises(ValueError):
                             browser_entry(root, browser, VERSION, arch)
+
+    def test_ublock_fetch_and_extract_verify_digest_paths_and_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            archive = root / 'ublock.zip'
+            manifest = dict(manifest_version=2, name='uBlock Origin', version='1.78.0')
+            with zipfile.ZipFile(archive, 'w') as bundle:
+                bundle.writestr('uBlock0.chromium/manifest.json', json.dumps(manifest))
+                bundle.writestr('uBlock0.chromium/background.html', '<html></html>')
+            data = archive.read_bytes()
+            source = dict(name='uBlock Origin', version='1.78.0', url='https://example.invalid/ublock.zip',
+                          size=len(data), sha256=hashlib.sha256(data).hexdigest())
+            # Reuse verified archive without redownloading.
+            with patch.object(fetch, 'download', side_effect=AssertionError('existing verified file must not redownload')):
+                self.assertEqual(fetch_ublock(archive, source), archive)
+            ext_dir, parsed = extract_ublock(archive, root / 'out', source)
+            self.assertEqual(ext_dir, root / 'out' / 'uBlock0.chromium')
+            self.assertEqual(parsed, manifest)
+            # Reject tampered digest or wrong manifest version.
+            with self.assertRaises(ValueError):
+                extract_ublock(archive, root / 'bad-hash', dict(source, sha256=DIGEST))
+            bad_manifest = root / 'bad-manifest.zip'
+            with zipfile.ZipFile(bad_manifest, 'w') as bundle:
+                bundle.writestr('uBlock0.chromium/manifest.json', json.dumps(dict(manifest, manifest_version=3)))
+            bad_bytes = bad_manifest.read_bytes()
+            bad_source = dict(source, size=len(bad_bytes), sha256=hashlib.sha256(bad_bytes).hexdigest())
+            with self.assertRaisesRegex(ValueError, 'uBlock Origin MV2'):
+                extract_ublock(bad_manifest, root / 'bad-mv3', bad_source)
+            # Reject path traversal inside archive.
+            traversal = root / 'traversal.zip'
+            with zipfile.ZipFile(traversal, 'w') as bundle:
+                bundle.writestr('../escape.txt', 'nope')
+            trav_bytes = traversal.read_bytes()
+            trav_source = dict(source, size=len(trav_bytes), sha256=hashlib.sha256(trav_bytes).hexdigest())
+            with self.assertRaisesRegex(ValueError, 'unsafe path'):
+                extract_ublock(traversal, root / 'bad-trav', trav_source)
 
 
 if __name__ == '__main__':

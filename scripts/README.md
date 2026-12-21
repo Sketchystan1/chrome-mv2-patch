@@ -79,9 +79,14 @@ executables in `out/<arch>/`.
 Build and run the targets covering the change; omit `--target` and `-R` only when
 the complete native suite is necessary. Reuse completed checks until a related
 edit invalidates them, and never rebuild artifacts in use by a browser test.
-The ARM64 workflow skips unrelated pushes, builds once, runs independent native
-checks in parallel and discovers each browser once inside its lifecycle test.
-Manual dispatch can select Edge or Chrome across Stable, Beta and Canary.
+The single [Windows release workflow](../.github/workflows/win-build.yml) runs
+only on `CHANGELOG.md` updates on `master` and manual dispatch: a new dated
+version runs build, tests and release publishing; an `## [Unreleased]` top
+heading runs build and all tests without publishing; an already-tagged version
+is skipped. It builds x64, x86 and ARM64, runs native CTest on all three
+architectures, and verifies real uBlock Origin MV2 installation and ad-blocking
+across Chrome and Edge on x64, x86 and ARM64 before publishing a release. Manual
+dispatch supports `dry_run`, `browser`, `arch`, `channel` and `source_run`.
 
 ## Fetch and inspect a reference build
 
@@ -158,16 +163,20 @@ behavior, and restarts with an empty cache. These browser experiments are
 separate from the local fixture suite.
 
 `--arch arm64` selects ARM64 helpers and the ARM64 DLL and requires native ARM64
-Windows. The [Windows ARM64 workflow](../.github/workflows/win-arm64-test.yml)
-builds and runs native CTest on `windows-11-arm`. Pushes to `master` test the
-latest Chrome Stable and the runner-installed Edge Stable; manual dispatch tests
-Stable, Beta and Canary in six independent jobs and can select one browser and
-channel. Each job saves
+Windows. The unified [Windows release workflow](../.github/workflows/win-build.yml)
+builds and runs native CTest for x64/x86 on `windows-latest` and for ARM64 on
+`windows-11-arm`, then tests the exact release-packaged `secur32.dll` against
+Chrome and Edge across x64, x86 and ARM64. Each job saves
 vendor download metadata, browser identities and scan reports, including on failure.
-Both browsers run the seven-phase signed CRX/MV2 lifecycle. Edge Stable copies the
-runner's installed `Application` tree into `_scratch` and records the source,
-staged executable and browser DLL hashes. The copied-tree test puts the proxy
-beside the staged `Application/msedge.exe`; its test launcher preloads that exact
+All six browser targets run the seven-phase signed CRX lifecycle with real,
+unmodified uBlock Origin MV2 (`uBlock0_1.78.0.chromium.zip`, SHA-256 verified),
+confirming installation, enable/disable, `readyToFilter` background startup,
+real EasyList ad-script blocking (`/ads/cbr.js`) while allowing normal scripts,
+cached and cold restarts, and stock restoration. Edge Stable x64 and ARM64 copy
+the runner's installed `Application` tree into `_scratch` and record the source,
+staged executable and browser DLL hashes; Edge Stable x86 fetches the complete
+x86 Edge Update package. The copied-tree test puts the proxy
+beside the staged `msedge.exe`; its test launcher preloads that exact
 file and the lifecycle asserts its loaded path and patched gate bytes. This
 confirms patcher behavior on the current Edge build while identifying the load as
 test-assisted rather than normal Windows DLL search. Profiles, registry state,
@@ -176,7 +185,8 @@ and Canary still use extracted copies; their direct top-level
 `Application/msedge.exe` diagnostic reports `not_tested` when the update payload
 does not contain an installed application root. Copied-browser CRX runs use the
 registry test DLL to isolate extension registry reads. Use
-`-f browser=edge -f channel=stable` to rerun Edge Stable alone.
+`-f dry_run=true -f browser=edge -f arch=arm64 -f channel=stable` to test a
+single target manually.
 
 ```text
 python scripts/fetch_arm64_browser.py --browser chrome --channel canary --out _scratch/arm64-browser

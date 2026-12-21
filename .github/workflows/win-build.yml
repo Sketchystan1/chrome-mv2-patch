@@ -1,30 +1,140 @@
-# Builds the Windows secur32.dll proxy (x64/x86/arm64) and publishes
-# mv2-patch-<ver>-win-<arch>.zip to v<ver>. The newest dated CHANGELOG.md
-# heading supplies <ver> and CMake stamps it into the DLL ProductVersion.
-# Each ZIP contains only install.bat and secur32.dll at its root.
-# Release notes include the matching CHANGELOG.md entry and earlier entries
-# in the same major version.
-# (GitHub also auto-attaches "Source code" links to every release - the whole
-# repo, minus gitignored build/ and out/ - which cannot be scoped or
-# disabled.)
+# Single Windows release & test workflow.
+# Builds the Windows secur32.dll proxy (x64/x86/arm64), runs native CTest on
+# x64, x86 and ARM64, verifies real uBlock Origin MV2 CRX lifecycle and ad
+# blocking on Chrome and Edge across x64, x86 and ARM64, and publishes
+# mv2-patch-<ver>-win-<arch>.zip to v<ver> only when all checks pass.
+#
+# Regular pushes without a CHANGELOG.md release change do not trigger tests.
+# The newest dated CHANGELOG.md heading supplies <ver> and CMake stamps it into
+# the DLL ProductVersion. Each ZIP contains only install.bat and secur32.dll at
+# its root. Release notes include the matching CHANGELOG.md entry and earlier
+# entries in the same major version.
 #
 # Requires mv2-mem-patch-win/version.rc to be committed (build.bat compiles it).
-name: Build Windows MV2 Patcher
+name: Build and Test Windows MV2 Patcher
 
 on:
   push:
     branches: [master]
     paths: [CHANGELOG.md]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and run tests without publishing a GitHub release
+        type: boolean
+        default: false
+      browser:
+        description: Browser to test
+        type: choice
+        default: all
+        options: [all, chrome, edge]
+      arch:
+        description: Architecture to test
+        type: choice
+        default: all
+        options: [all, x64, x86, arm64]
+      channel:
+        description: Channel to test
+        type: choice
+        default: stable
+        options: [stable, all, beta, canary]
+      source_run:
+        description: Replay vendor installer metadata from this completed run (empty uses current channels)
+        type: string
+        default: ''
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
+
+concurrency:
+  group: win-build-${{ github.ref }}-${{ inputs.browser || 'all' }}-${{ inputs.arch || 'all' }}-${{ inputs.channel || 'stable' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
-  build:
-    runs-on: windows-latest
+  check:
+    name: Check release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      should_run: ${{ steps.check.outputs.should_run }}
+      should_publish: ${{ steps.check.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: CHANGELOG.md
+      - name: Check CHANGELOG version and existing tag
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          first_heading=$(tr -d '\r' < CHANGELOG.md | grep -m1 -E '^## \[' || true)
+          ver=$(tr -d '\r' < CHANGELOG.md | grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$' | sed -E 's/^## \[([0-9]+\.[0-9]+\.[0-9]+)\].*/\1/' || true)
+          if [ -z "$ver" ]; then
+            echo "::error::CHANGELOG.md must contain a dated [major.minor.patch] release heading"
+            exit 1
+          fi
+          tag="v$ver"
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          unreleased=false
+          if printf '%s\n' "$first_heading" | grep -qiE '^## \[unreleased\][[:space:]]*$'; then
+            unreleased=true
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            if [ "$unreleased" = "true" ]; then
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              echo "Manual dispatch with [Unreleased] heading: running build and tests only (publish skipped)." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              echo "Manual dispatch for $tag: running build and tests." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          if [ "$unreleased" = "true" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "[Unreleased] heading detected: running build and all tests without publishing a release." >> "$GITHUB_STEP_SUMMARY"
+          elif git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "Tag $tag already exists; skipping release build, tests and publish." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "New release version $tag detected; running build, tests and publish." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build:
+    name: Build Windows (x64/x86/arm64) & test x64/x86
+    needs: check
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Check release notes script
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/tests/release-notes.ps1
+
+      - name: Check portable fixtures
+        shell: pwsh
+        run: |
+          python scripts/run_tests.py --only image matrix fetch macho runner cdp crx-cdp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test_autoscan_runtime_memory.py
+
+      - name: Fetch verified uBlock Origin MV2 archive
+        shell: pwsh
+        run: python scripts/fetch_arm64_browser.py --ublock-out _scratch/ublock/uBlock0.chromium.zip
 
       # windows-latest ships VS 2022 with the C++ workload; build.bat finds it
       # via vswhere and calls vcvarsall itself. All requested target tools are required.
@@ -33,6 +143,27 @@ jobs:
         run: |
           call mv2-mem-patch-win\build.bat all
           if errorlevel 1 exit /b 1
+
+      - name: Build and run native tests (x64/x86)
+        shell: cmd
+        run: |
+          setlocal EnableExtensions
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          if not exist "%VSWHERE%" set "VSWHERE=%ProgramFiles%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq tokens=*" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "MV2_VS=%%I"
+          if not defined MV2_VS (echo MSVC tools are required. & exit /b 1)
+          set "CMAKE_TOOLS=%MV2_VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;%MV2_VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          cd mv2-mem-patch-win || exit /b 1
+          call :test_arch x64 x64 || exit /b 1
+          call :test_arch x86 x64_x86 || exit /b 1
+          exit /b 0
+          :test_arch
+          setlocal
+          call "%MV2_VS%\VC\Auxiliary\Build\vcvarsall.bat" %~2 >nul || exit /b 1
+          set "PATH=%CMAKE_TOOLS%;%PATH%"
+          cmake --build out/%~1 --parallel 4 || exit /b 1
+          ctest --preset %~1 --parallel 4 || exit /b 1
+          endlocal & exit /b 0
 
       # Zip each architecture with bsdtar (Compress-Archive writes backslash entry
       # separators, which non-Windows unzip tools mishandle).
@@ -82,10 +213,230 @@ jobs:
           if (-not $notes) { throw "empty changelog entry for $ver" }
           Set-Content -LiteralPath 'release-notes.md' -Value $entry.Value.Trim() -Encoding utf8
 
+      - name: Stage release notes with ZIPs
+        shell: pwsh
+        run: Copy-Item -LiteralPath 'release-notes.md' -Destination 'release-assets/release-notes.md'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          if-no-files-found: error
+          path: release-assets/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ublock-origin
+          if-no-files-found: error
+          path: _scratch/ublock/uBlock0.chromium.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x64-test-binaries
+          if-no-files-found: error
+          path: |
+            mv2-mem-patch-win/out/x64/mv2-scan.exe
+            mv2-mem-patch-win/out/x64/test-launch.exe
+            mv2-mem-patch-win/out/x64/registry-test.dll
+            mv2-mem-patch-win/out/x64/browser-ui.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86-test-binaries
+          if-no-files-found: error
+          path: |
+            mv2-mem-patch-win/out/x86/mv2-scan.exe
+            mv2-mem-patch-win/out/x86/test-launch.exe
+            mv2-mem-patch-win/out/x86/registry-test.dll
+            mv2-mem-patch-win/out/x86/browser-ui.exe
+
+  build-arm64:
+    name: Build & test native ARM64
+    needs: check
+    if: needs.check.outputs.should_run == 'true' && (github.event_name == 'push' || inputs.arch == 'all' || inputs.arch == 'arm64')
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: arm64
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+      - name: Check portable fixtures
+        run: |
+          python scripts/run_tests.py --only image fetch crx-cdp runner
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test_autoscan_runtime_memory.py
+      - name: Build ARM64 test helpers and run native CTest
+        working-directory: mv2-mem-patch-win
+        run: |
+          cmake --preset arm64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build out/arm64 --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --preset arm64 --parallel 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm64-test-binaries
+          if-no-files-found: error
+          path: |
+            mv2-mem-patch-win/out/arm64/mv2-scan.exe
+            mv2-mem-patch-win/out/arm64/test-launch.exe
+            mv2-mem-patch-win/out/arm64/registry-test.dll
+            mv2-mem-patch-win/out/arm64/browser-ui.exe
+
+  test-browsers:
+    name: ${{ matrix.browser }} ${{ matrix.channel }} ${{ matrix.arch }}
+    needs: [check, build, build-arm64]
+    if: always() && needs.check.outputs.should_run == 'true' && needs.build.result == 'success' && (needs.build-arm64.result == 'success' || needs.build-arm64.result == 'skipped')
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: ${{ fromJSON(inputs.browser == 'edge' && '["edge"]' || inputs.browser == 'chrome' && '["chrome"]' || '["chrome","edge"]') }}
+        arch: ${{ fromJSON(inputs.arch == 'x64' && '["x64"]' || inputs.arch == 'x86' && '["x86"]' || inputs.arch == 'arm64' && '["arm64"]' || '["x64","x86","arm64"]') }}
+        channel: ${{ fromJSON(inputs.channel == 'all' && '["stable","beta","canary"]' || inputs.channel == 'beta' && '["beta"]' || inputs.channel == 'canary' && '["canary"]' || '["stable"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.arch }}-test-binaries
+          path: mv2-mem-patch-win/out/${{ matrix.arch }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: ublock-origin
+          path: _scratch/ublock
+      - name: Extract release secur32.dll
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $zip = Get-Item -Path "release-assets/mv2-patch-*-win-$env:ARCH.zip" | Select-Object -First 1
+          if (-not $zip) { throw "release ZIP not found for $env:ARCH" }
+          $dest = "mv2-mem-patch-win/build/$env:ARCH"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          tar -xf $zip.FullName -C $dest secur32.dll
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath "$dest/secur32.dll" -PathType Leaf)) { throw "secur32.dll missing from $($zip.Name)" }
+      - name: Prepare stock browser
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+          BROWSER: ${{ matrix.browser }}
+          CHANNEL: ${{ matrix.channel }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $sourceArgs = @()
+          $useInstalledEdge = $env:BROWSER -eq 'edge' -and $env:CHANNEL -eq 'stable' -and $env:ARCH -ne 'x86'
+          if ($env:SOURCE_RUN) {
+            gh run download $env:SOURCE_RUN --repo $env:GITHUB_REPOSITORY --name "$env:BROWSER-$env:CHANNEL-$env:ARCH-results" --dir _scratch/source
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $sourceArgs = @('--source', '_scratch/source/browser/source.json')
+            $recordedSource = Get-Content -LiteralPath '_scratch/source/browser/source.json' -Raw | ConvertFrom-Json
+            $useInstalledEdge = $useInstalledEdge -and [bool]$recordedSource.installed
+          }
+          if ($useInstalledEdge) {
+            python scripts/fetch_arm64_browser.py --browser edge --channel stable --arch $env:ARCH --installed --out _scratch/browser @sourceArgs
+          } else {
+            python scripts/fetch_arm64_browser.py --browser $env:BROWSER --channel $env:CHANNEL --arch $env:ARCH --out _scratch/browser @sourceArgs
+          }
+      - name: Direct Edge app-tree diagnostic with a fresh profile
+        id: install_context
+        if: matrix.browser == 'edge' && (matrix.channel == 'beta' || matrix.channel == 'canary')
+        continue-on-error: true
+        run: python scripts/test_autoscan_edge_install.py _scratch/browser/matrix.json --arch ${{ matrix.arch }} --work _scratch/install
+      - name: Check uBlock Origin signed CRX lifecycle
+        id: crx
+        if: always() && steps.fetch.outcome == 'success'
+        continue-on-error: true
+        run: python scripts/test_autoscan_crx.py _scratch/browser/matrix.json --arch ${{ matrix.arch }} --ublock-zip _scratch/ublock/uBlock0.chromium.zip --work _scratch/crx
+      - name: Enforce browser test results
+        if: always()
+        env:
+          BROWSER: ${{ matrix.browser }}
+          CHANNEL: ${{ matrix.channel }}
+          INSTALL_CONTEXT: ${{ steps.install_context.outcome }}
+          CRX: ${{ steps.crx.outcome }}
+        run: |
+          $failed = $env:CRX -ne 'success'
+          if ($env:BROWSER -eq 'edge' -and $env:CHANNEL -in @('beta', 'canary') -and $env:INSTALL_CONTEXT -ne 'success') { $failed = $true }
+          if ($failed) { exit 1 }
+      - name: Record browser identity and result
+        if: always()
+        env:
+          BROWSER: ${{ matrix.browser }}
+          CHANNEL: ${{ matrix.channel }}
+          ARCH: ${{ matrix.arch }}
+          RESULT: ${{ job.status }}
+          INSTALL_CONTEXT: ${{ steps.install_context.outcome }}
+        run: |
+          "### $env:BROWSER $env:CHANNEL $($env:ARCH.ToUpper()): $env:RESULT" >> $env:GITHUB_STEP_SUMMARY
+          if ($env:BROWSER -eq 'edge' -and $env:CHANNEL -in @('beta', 'canary')) { "Direct app-tree diagnostic (fresh profile): $env:INSTALL_CONTEXT" >> $env:GITHUB_STEP_SUMMARY }
+          if (Test-Path -LiteralPath '_scratch/browser/source.json') {
+            $source = Get-Content -LiteralPath '_scratch/browser/source.json' -Raw | ConvertFrom-Json
+            "Version: $($source.version)" >> $env:GITHUB_STEP_SUMMARY
+            if ($source.installed) {
+              "Installed Edge application: $($source.application)" >> $env:GITHUB_STEP_SUMMARY
+              "Installed executable SHA-256: $($source.executable_sha256)" >> $env:GITHUB_STEP_SUMMARY
+              "Installed browser DLL SHA-256: $($source.binary_sha256)" >> $env:GITHUB_STEP_SUMMARY
+            } else {
+              "Installer SHA-256: $($source.sha256)" >> $env:GITHUB_STEP_SUMMARY
+            }
+          }
+          if (Test-Path -LiteralPath '_scratch/crx/scan.json') {
+            $report = Get-Content -LiteralPath '_scratch/crx/scan.json' -Raw | ConvertFrom-Json
+            "Browser DLL SHA-256: $($report.sha256)" >> $env:GITHUB_STEP_SUMMARY
+            "Discovery ready: $($report.ready); error: $($report.error)" >> $env:GITHUB_STEP_SUMMARY
+          }
+          if (Test-Path -LiteralPath '_scratch/crx/results.json') {
+            $crxResult = Get-Content -LiteralPath '_scratch/crx/results.json' -Raw | ConvertFrom-Json
+            "Extension: $($crxResult.ublock_name) $($crxResult.ublock_version) (passed=$($crxResult.passed))" >> $env:GITHUB_STEP_SUMMARY
+          }
+          if (Test-Path -LiteralPath '_scratch/install/results.json') {
+            $diagnostic = Get-Content -LiteralPath '_scratch/install/results.json' -Raw | ConvertFrom-Json
+            "Direct app-tree result: $($diagnostic.direct_dll_only); $($diagnostic.error)" >> $env:GITHUB_STEP_SUMMARY
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.browser }}-${{ matrix.channel }}-${{ matrix.arch }}-results
+          path: |
+            _scratch/browser/source.json
+            _scratch/browser/matrix.json
+            _scratch/install/*.json
+            _scratch/install/*.log
+            _scratch/crx/*.json
+            _scratch/crx/*.log
+            _scratch/crx/*.stderr
+            _scratch/crx/*.txt
+
+  publish:
+    name: Publish release
+    needs: [check, build, build-arm64, test-browsers]
+    if: needs.check.outputs.should_run == 'true' && needs.check.outputs.should_publish == 'true' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || (inputs.dry_run != true && inputs.browser == 'all' && inputs.arch == 'all' && inputs.channel == 'stable'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.package.outputs.version }}
-          body_path: release-notes.md
+          tag_name: ${{ needs.build.outputs.version }}
+          body_path: release-assets/release-notes.md
           files: release-assets/*.zip
           fail_on_unmatched_files: true

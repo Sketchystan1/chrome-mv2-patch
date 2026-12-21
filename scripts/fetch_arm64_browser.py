@@ -16,6 +16,7 @@ import subprocess
 from urllib.parse import urlsplit
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 
 from fetch_chrome_binary import (REPO, PLATFORMS, _pe_machine, binary_version,
                                  download, extract, find_seven_zip, locate_binary)
@@ -24,6 +25,14 @@ APPIDS = {
     'stable': '{8a69d345-d564-463c-aff1-a69d9e530f96}',
     'beta': '{8237e44a-0054-442c-b6b6-ea0509993955}',
     'canary': '{4ea16ac7-fd5a-47c3-875b-dbf4a2008c20}',
+}
+
+UBLOCK_SOURCE = {
+    'name': 'uBlock Origin',
+    'version': '1.78.0',
+    'url': 'https://github.com/gorhill/uBlock/releases/download/1.78.0/uBlock0_1.78.0.chromium.zip',
+    'sha256': '7f2eed1dd9ad6e8d50b7dedfd483c476afa4ae7284cf1dac00472f6460eeb50e',
+    'size': 4511118,
 }
 
 
@@ -169,17 +178,69 @@ def installed_edge_entry(arch='arm64', roots=None):
     raise ValueError(f'no installed Edge {arch.upper()} application found: {detail}')
 
 
+def fetch_ublock(dest, source=UBLOCK_SOURCE):
+    dest = Path(dest).resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        if not download(source['url'], str(dest)):
+            raise ValueError('uBlock Origin download failed')
+    verify_download(dest, source)
+    return dest
+
+
+def extract_ublock(archive, dest_dir, source=UBLOCK_SOURCE):
+    archive = Path(archive).resolve()
+    verify_download(archive, source)
+    dest_dir = Path(dest_dir).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=False)
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.infolist():
+            member_path = Path(member.filename)
+            if member_path.is_absolute() or '..' in member_path.parts:
+                raise ValueError(f'unsafe path in uBlock Origin archive: {member.filename}')
+            target = (dest_dir / member_path).resolve()
+            if not target.is_relative_to(dest_dir):
+                raise ValueError(f'archive member escapes destination: {member.filename}')
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(member) as src, target.open('wb') as dst:
+                    shutil.copyfileobj(src, dst)
+    manifests = sorted(dest_dir.rglob('manifest.json'))
+    if len(manifests) != 1:
+        raise ValueError(f'expected one manifest.json in uBlock Origin archive, found {len(manifests)}')
+    extension_dir = manifests[0].parent
+    manifest = json.loads(manifests[0].read_text(encoding='utf-8'))
+    if (manifest.get('manifest_version') != 2 or manifest.get('name') != source['name']
+            or manifest.get('version') != source['version']):
+        raise ValueError('extracted extension is not the expected uBlock Origin MV2 release')
+    return extension_dir, manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--browser', choices=('chrome', 'edge'), required=True)
-    parser.add_argument('--channel', choices=tuple(APPIDS), required=True)
+    parser.add_argument('--browser', choices=('chrome', 'edge'))
+    parser.add_argument('--channel', choices=tuple(APPIDS))
     parser.add_argument('--arch', choices=('x64', 'x86', 'arm64'), default='arm64')
     parser.add_argument('--source', type=Path, help='replay a recorded vendor source.json instead of querying the current channel')
     parser.add_argument('--installed', action='store_true',
                         help='use the installed Edge Stable Application tree instead of downloading an extracted copy')
-    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--ublock-out', type=Path,
+                        help='download and verify the pinned uBlock Origin MV2 Chromium archive into _scratch')
+    parser.add_argument('--out', type=Path)
     args = parser.parse_args()
     try:
+        if args.ublock_out:
+            ublock_out = args.ublock_out.resolve()
+            if not ublock_out.is_relative_to((REPO / '_scratch').resolve()):
+                raise ValueError('uBlock Origin downloads must stay beneath _scratch')
+            fetched = fetch_ublock(ublock_out)
+            print(json.dumps(dict(UBLOCK_SOURCE, path=str(fetched))), flush=True)
+            if not args.browser and not args.out:
+                return 0
+        if not args.browser or not args.channel or not args.out:
+            raise ValueError('--browser, --channel and --out are required unless only --ublock-out is used')
         out = args.out.resolve()
         if not out.is_relative_to((REPO / '_scratch').resolve()):
             raise ValueError('browser downloads must stay beneath _scratch')
